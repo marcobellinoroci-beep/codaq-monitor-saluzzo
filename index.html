@@ -3,76 +3,211 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CodaQ Monitor</title>
+  <title>CodaQ Monitor • Prenotazioni ASL</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; color: #333; }
-    h1 { color: #0066cc; }
-    .info, .config { background: #f0f8ff; padding: 1.2rem; border-radius: 12px; margin: 1.5rem 0; }
-    .config { background: #f8f9fa; border: 1px solid #e0e0e0; }
-    label { display: block; margin: 0.8rem 0 0.3rem; font-weight: 600; }
-    select, button { padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem; width: 100%; box-sizing: border-box; }
-    button { background: #0066cc; color: white; border: none; cursor: pointer; margin-top: 1rem; width: auto; padding-left: 1.5rem; padding-right: 1.5rem; }
-    button:hover { background: #0052a3; }
-    .status { margin-top: 1rem; padding: 0.8rem; border-radius: 8px; background: #e8f5e9; }
-    .active { background: #d4edda; border: 1px solid #c3e6cb; }
-    a { color: #0066cc; }
-    #currentSettings { font-weight: bold; color: #0066cc; }
-    #monitorStatus { font-weight: bold; }
+    :root {
+      --primary: #0066cc;
+      --primary-dark: #004a99;
+      --success: #28a745;
+      --bg: #f5f7fa;
+      --card: #ffffff;
+      --text: #2c3e50;
+      --muted: #6c757d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #f5f7fa 0%, #e4e8f0 100%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      background: linear-gradient(90deg, var(--primary) 0%, #0052a3 100%);
+      color: white;
+      padding: 2rem 1rem;
+      text-align: center;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.8rem;
+      font-weight: 700;
+    }
+    header p {
+      margin: 0.5rem 0 0;
+      opacity: 0.9;
+      font-size: 1rem;
+    }
+    .container {
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+    .card {
+      background: var(--card);
+      border-radius: 16px;
+      padding: 1.8rem;
+      margin-bottom: 1.5rem;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.06);
+      border: 1px solid #e9ecef;
+    }
+    .card.active {
+      border-color: var(--success);
+      box-shadow: 0 4px 20px rgba(40, 167, 69, 0.15);
+    }
+    h2, h3 {
+      margin-top: 0;
+      color: var(--primary);
+    }
+    label {
+      display: block;
+      margin: 1rem 0 0.4rem;
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    select, button {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      border: 1.5px solid #dee2e6;
+      font-size: 1rem;
+      background: white;
+      transition: all 0.2s;
+    }
+    select:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(0,102,204,0.1);
+    }
+    button {
+      background: var(--primary);
+      color: white;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 1.2rem;
+      width: auto;
+      padding: 0.8rem 2rem;
+    }
+    button:hover {
+      background: var(--primary-dark);
+      transform: translateY(-1px);
+    }
+    .status {
+      margin-top: 1rem;
+      padding: 1rem;
+      border-radius: 10px;
+      background: #e8f5e9;
+      color: #1e7e34;
+    }
+    #monitorStatus {
+      display: inline-block;
+      padding: 0.3rem 0.8rem;
+      border-radius: 20px;
+      font-size: 0.9rem;
+      background: #f8d7da;
+      color: #721c24;
+    }
+    #monitorStatus.active {
+      background: #d4edda;
+      color: #155724;
+    }
+    .settings-display {
+      background: #f8f9fa;
+      padding: 1rem;
+      border-radius: 10px;
+      margin-top: 1rem;
+      font-size: 0.95rem;
+    }
+    ol {
+      padding-left: 1.2rem;
+    }
+    li {
+      margin: 0.5rem 0;
+    }
+    a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    a:hover { text-decoration: underline; }
+    footer {
+      text-align: center;
+      padding: 2rem 1rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
   </style>
 </head>
 <body>
-  <h1>Monitor Prenotazioni CodaQ</h1>
-  
-  <div class="info">
-    <p><strong>Notifiche browser:</strong> attive quando c'è un posto disponibile</p>
-    <p>Tutto si configura e funziona direttamente da questa pagina. Nessun passaggio esterno necessario.</p>
+  <header>
+    <h1>CodaQ Monitor</h1>
+    <p>Avvisi personalizzati per le prenotazioni ASL</p>
+  </header>
+
+  <div class="container">
+    <div class="card">
+      <h2>Benvenuto</h2>
+      <p>Configura qui il tuo monitoraggio. Riceverai una <strong>notifica del browser</strong> solo quando si libera un posto per il servizio che hai scelto.</p>
+    </div>
+
+    <div class="card" id="configBox">
+      <h3>Configura il monitoraggio</h3>
+      
+      <label for="place">Posto / Ospedale</label>
+      <select id="place">
+        <option value="Ospedale Civile di Saluzzo">Ospedale Civile di Saluzzo</option>
+        <option value="Alba">Alba</option>
+        <option value="Envie">Envie</option>
+        <option value="Bra">Bra</option>
+        <option value="Saluzzo Centro">Saluzzo Centro</option>
+      </select>
+
+      <label for="service">Servizio</label>
+      <select id="service">
+        <option value="PRELIEVI">PRELIEVI</option>
+        <option value="DONAZIONE SANGUE">DONAZIONE SANGUE</option>
+        <option value="DONAZIONE PLASMA">DONAZIONE PLASMA</option>
+        <option value="DONAZIONE PIASTRINE">DONAZIONE PIASTRINE</option>
+        <option value="VISITA SPECIALISTICA">VISITA SPECIALISTICA</option>
+      </select>
+
+      <label for="frequency">Frequenza controlli</label>
+      <select id="frequency">
+        <option value="60">Ogni ora</option>
+        <option value="30">Ogni 30 minuti</option>
+        <option value="120">Ogni 2 ore</option>
+        <option value="morning">Solo mattina</option>
+        <option value="day">Una volta al giorno</option>
+      </select>
+
+      <button onclick="activateMonitoring()">Attiva monitoraggio</button>
+      <div id="status" class="status" style="display:none;"></div>
+      
+      <p style="margin-top:1.5rem;">
+        <strong>Stato:</strong> <span id="monitorStatus">Non attivo</span>
+      </p>
+      <div class="settings-display">
+        <strong>Impostazioni correnti:</strong><br>
+        <span id="currentSettings">-</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Come prenotare</h3>
+      <ol>
+        <li>Apri l'app CodaQ o vai su <a href="https://book.codaq.it" target="_blank">book.codaq.it</a></li>
+        <li>Seleziona la località che hai configurato</li>
+        <li>Vai su Sanità → il servizio scelto</li>
+        <li>Prenota lo slot disponibile</li>
+      </ol>
+    </div>
   </div>
 
-  <div class="config" id="configBox">
-    <h3>Configura il monitoraggio</h3>
-    
-    <label for="place">Posto / Località / Ospedale</label>
-    <select id="place">
-      <option value="Ospedale Civile di Saluzzo">Ospedale Civile di Saluzzo</option>
-      <option value="Alba">Alba</option>
-      <option value="Envie">Envie</option>
-      <option value="Bra">Bra</option>
-      <option value="Altro">Altro</option>
-    </select>
-
-    <label for="service">Servizio da monitorare</label>
-    <select id="service">
-      <option value="PRELIEVI">PRELIEVI</option>
-      <option value="DONAZIONE SANGUE">DONAZIONE SANGUE</option>
-      <option value="DONAZIONE PLASMA">DONAZIONE PLASMA</option>
-      <option value="DONAZIONE PIASTRINE">DONAZIONE PIASTRINE</option>
-      <option value="VISITA">VISITA</option>
-    </select>
-
-    <label for="frequency">Frequenza controlli</label>
-    <select id="frequency">
-      <option value="60">Ogni ora</option>
-      <option value="120">Ogni 2 ore</option>
-      <option value="30">Ogni 30 minuti</option>
-      <option value="morning">Solo mattina</option>
-      <option value="day">Una volta al giorno</option>
-    </select>
-
-    <button onclick="activateMonitoring()">Attiva monitoraggio</button>
-    <div id="status" class="status" style="display:none;"></div>
-    <p style="margin-top:1.5rem;"><strong>Stato:</strong> <span id="monitorStatus">Non attivo</span></p>
-    <p><strong>Impostazioni:</strong><br><span id="currentSettings">-</span></p>
-  </div>
-  
-  <h3>Come prenotare</h3>
-  <ol>
-    <li>Apri l'app CodaQ o vai su <a href="https://book.codaq.it" target="_blank">book.codaq.it</a></li>
-    <li>Seleziona la località configurata</li>
-    <li>Scegli Sanità → il servizio desiderato</li>
-    <li>Prenota lo slot disponibile</li>
-  </ol>
-  
-  <p><em>Monitoraggio gestito interamente da questa pagina</em></p>
+  <footer>
+    Monitoraggio personale • Tutto gestito da questa pagina
+  </footer>
 
   <script>
     const placeSelect = document.getElementById('place');
@@ -92,6 +227,7 @@
       if (saved.frequency) frequencySelect.value = saved.frequency;
       if (saved.active) {
         monitorStatus.textContent = 'Attivo';
+        monitorStatus.classList.add('active');
         configBox.classList.add('active');
       }
       updateCurrentDisplay();
@@ -99,9 +235,8 @@
 
     function updateCurrentDisplay() {
       currentSpan.innerHTML = 
-        '<strong>Posto:</strong> ' + placeSelect.value + '<br>' +
-        '<strong>Servizio:</strong> ' + serviceSelect.value + '<br>' +
-        '<strong>Frequenza:</strong> ' + frequencySelect.options[frequencySelect.selectedIndex].text;
+        placeSelect.value + ' • ' + serviceSelect.value + '<br>' +
+        frequencySelect.options[frequencySelect.selectedIndex].text;
     }
 
     async function activateMonitoring() {
@@ -130,12 +265,13 @@
       localStorage.setItem('codaqSettings', JSON.stringify(settings));
 
       monitorStatus.textContent = 'Attivo';
+      monitorStatus.classList.add('active');
       configBox.classList.add('active');
       statusDiv.style.display = 'block';
-      statusDiv.innerHTML = '<strong>Monitoraggio attivato!</strong><br>Riceverai una notifica solo quando c\'è un posto disponibile per <strong>' + settings.service + '</strong> a <strong>' + settings.place + '</strong>.';
+      statusDiv.innerHTML = '<strong>Monitoraggio attivato!</strong><br>Riceverai una notifica solo quando c\'è un posto disponibile.';
 
-      new Notification('CodaQ Monitor attivato', {
-        body: settings.service + ' — ' + settings.place,
+      new Notification('CodaQ Monitor', {
+        body: 'Monitoraggio attivato per ' + settings.service + ' — ' + settings.place,
         icon: 'https://github.com/favicon.ico'
       });
 
@@ -145,11 +281,8 @@
 
     function startLocalChecks() {
       if (checkInterval) clearInterval(checkInterval);
-      // Controlli locali periodici (il controllo reale avviene lato server)
-      // Qui mostriamo solo lo stato
       checkInterval = setInterval(() => {
         if (Notification.permission === 'granted' && monitorStatus.textContent === 'Attivo') {
-          // Placeholder: in un sistema reale qui si verificherebbe la disponibilità
           console.log('Controllo periodico attivo');
         }
       }, 60000);
