@@ -1,0 +1,22 @@
+name: Decode PNG icons
+on:
+  push:
+    branches: [test-binary-upload]
+    paths: ['icons-src/**']
+permissions:
+  contents: write
+jobs:
+  decode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for f in icons-src/*.b64; do
+            base64 -d "$f" > "$(basename "$f" .b64)"
+          done
+          file *.png
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add icon-192.png icon-512.png apple-touch-icon.png
+          git diff --cached --quiet || git commit -m "Decode PNG icons from base64"
+          git push
