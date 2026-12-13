@@ -219,6 +219,7 @@
     .cat-chevron { color: var(--primary); font-size: 1.4rem; line-height: 1; }
     .cat-item:disabled .cat-chevron { visibility: hidden; }
     .cat-loading { color: var(--muted); font-size: 0.95rem; margin: 0.3rem 0; }
+    .cat-item.pending .cat-chevron { opacity: 0.5; }
     .site-footer {
       text-align: center;
       padding: 0 1rem 1.5rem;
@@ -255,6 +256,7 @@
       </div>
 
       <label for="place">Posto / Ospedale</label>
+      <p class="cat-loading" id="placesLoading" style="display:none;">Caricamento posti…</p>
       <select id="place">
         <option value="Ospedale Civile di Saluzzo">Ospedale Civile di Saluzzo</option>
         <option value="Alba">Alba</option>
@@ -329,7 +331,7 @@
 
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js')
+        navigator.serviceWorker.register('./sw.js?v=202612132250')
           .then((reg) => { swRegistration = reg; })
           .catch((err) => { console.log('Service worker non registrato', err); });
       });
@@ -413,7 +415,17 @@
     let selectedCategoryId = null;
     let pendingSaved = null;
 
-    async function cqPut(path, params) {
+    async function cqPut(path, params, attempt) {
+      try {
+        return await cqPutOnce(path, params);
+      } catch (err) {
+        if ((attempt || 0) >= 2) throw err;
+        await new Promise((res) => setTimeout(res, 500 * ((attempt || 0) + 1)));
+        return cqPut(path, params, (attempt || 0) + 1);
+      }
+    }
+
+    async function cqPutOnce(path, params) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       let response;
@@ -451,59 +463,90 @@
       return site.name + ' — ' + site.place;
     }
 
-    async function loadCatalog() {
+    // Stato di una categoria:
+    //   enabled = true  -> ha almeno una sede (verificato)
+    //   enabled = false -> sappiamo con certezza che non ha sedi
+    //   enabled = null  -> non ancora verificato o verifica fallita: resta selezionabile
+    function categoryEnabledFromSites(sites, complete) {
+      if (sites.length) return true;
+      return complete ? false : null;
+    }
+
+    async function loadCatalog(onProgress) {
       const places = await cqPut('place/list');
+      if (!places.length) throw new Error('Elenco posti vuoto');
+      let failedCategoryCalls = 0;
       const perPlace = await mapLimit(places, 8, async (place) => {
         try {
-          return { place, cats: await cqPut('place/category/list', { place: place.id }) };
+          return { place, cats: await cqPut('place/category/list', { place: place.id }), ok: true };
         } catch (err) {
-          return { place, cats: [] };
+          failedCategoryCalls++;
+          return { place, cats: [], ok: false };
         }
       });
       const categories = new Map();
       const candidates = new Map(); // catId -> [place]
       for (const { place, cats } of perPlace) {
         for (const c of cats) {
-          if (!categories.has(c.id)) categories.set(c.id, { id: c.id, name: c.name, enabled: false });
+          if (!categories.has(c.id)) categories.set(c.id, { id: c.id, name: c.name, enabled: null });
           if ((c.services || 0) > 0) {
             if (!candidates.has(c.id)) candidates.set(c.id, []);
             candidates.get(c.id).push(place);
           }
         }
       }
+      if (!categories.size) throw new Error('Nessuna categoria ricevuta');
       const sitesByCategory = {};
+      const sitesComplete = {};
+      for (const c of categories.values()) {
+        if (!candidates.has(c.id)) {
+          sitesByCategory[c.id] = [];
+          // Nessun posto dichiara servizi: vuota solo se tutte le chiamate sono riuscite.
+          c.enabled = failedCategoryCalls === 0 ? false : null;
+          sitesComplete[c.id] = failedCategoryCalls === 0;
+        }
+      }
+      if (onProgress) onProgress();
       for (const [catId, catPlaces] of candidates) {
+        let failed = 0;
         const lists = await mapLimit(catPlaces, 8, async (place) => {
           try {
             const sites = await cqPut('place/site/list', { place: place.id, category: catId });
             return sites.map((site) => Object.assign({}, site, { place: site.place || place.name, placeId: place.id, categoryId: catId }));
           } catch (err) {
+            failed++;
             return [];
           }
         });
         const sites = lists.flat();
         sites.sort((a, b) => siteLabel(a).localeCompare(siteLabel(b), 'it'));
         sitesByCategory[catId] = sites;
-        if (sites.length) categories.get(catId).enabled = true;
+        const complete = failed === 0 && failedCategoryCalls === 0;
+        sitesComplete[catId] = failed === 0;
+        categories.get(catId).enabled = categoryEnabledFromSites(sites, complete);
       }
       const order = [1, 7, 12];
+      const rank = (c) => c.enabled === false ? 1 : 0;
       const list = Array.from(categories.values()).sort((a, b) => {
         const ia = order.indexOf(a.id), ib = order.indexOf(b.id);
         if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
         return a.name.localeCompare(b.name, 'it');
       });
-      catalog = { categories: list, sitesByCategory };
+      const complete = failedCategoryCalls === 0 && Object.values(sitesComplete).every(Boolean);
+      catalog = { version: CATALOG_VERSION, complete, categories: list, sitesByCategory };
     }
 
     function renderCategories() {
       const box = document.getElementById('categoryList');
       box.innerHTML = '';
+      if (!catalog) return;
       for (const c of catalog.categories) {
+        const off = c.enabled === false;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'cat-item' + (c.id === selectedCategoryId ? ' selected' : '');
-        btn.disabled = !c.enabled;
+        btn.className = 'cat-item' + (c.id === selectedCategoryId ? ' selected' : '') + (c.enabled === null || c.enabled === undefined ? ' pending' : '');
+        btn.disabled = off;
         btn.setAttribute('role', 'option');
         btn.setAttribute('aria-selected', c.id === selectedCategoryId ? 'true' : 'false');
         btn.dataset.categoryId = c.id;
@@ -517,7 +560,7 @@
         chev.className = 'cat-chevron';
         chev.textContent = '›';
         btn.append(icon, name, chev);
-        if (c.enabled) btn.addEventListener('click', () => selectCategory(c.id, null, null));
+        if (!off) btn.addEventListener('click', () => selectCategory(c.id, null, null));
         box.appendChild(btn);
       }
     }
@@ -593,9 +636,56 @@
       }
     }
 
+    // Carica le sedi di una categoria su richiesta, se il catalogo non le ha (verifica fallita o incompleta).
+    async function ensureCategorySites(catId) {
+      if (!catalog) return;
+      const have = catalog.sitesByCategory[catId] || [];
+      const cat = catalog.categories.find((c) => c.id === catId);
+      if (have.length || !cat || cat.enabled === false) return;
+      const loading = document.getElementById('placesLoading');
+      if (loading) loading.style.display = 'block';
+      try {
+        const places = await cqPut('place/list');
+        let failed = 0;
+        const perPlace = await mapLimit(places, 8, async (place) => {
+          try {
+            return { place, cats: await cqPut('place/category/list', { place: place.id }) };
+          } catch (err) {
+            failed++;
+            return { place, cats: [] };
+          }
+        });
+        const catPlaces = perPlace.filter(({ cats }) => cats.some((c) => c.id === catId && (c.services || 0) > 0)).map(({ place }) => place);
+        let siteFailed = 0;
+        const lists = await mapLimit(catPlaces, 8, async (place) => {
+          try {
+            const sites = await cqPut('place/site/list', { place: place.id, category: catId });
+            return sites.map((site) => Object.assign({}, site, { place: site.place || place.name, placeId: place.id, categoryId: catId }));
+          } catch (err) {
+            siteFailed++;
+            return [];
+          }
+        });
+        const sites = lists.flat();
+        sites.sort((a, b) => siteLabel(a).localeCompare(siteLabel(b), 'it'));
+        if (sites.length) {
+          catalog.sitesByCategory[catId] = sites;
+          cat.enabled = true;
+        } else if (failed === 0 && siteFailed === 0) {
+          cat.enabled = false;
+        }
+        renderCategories();
+      } catch (err) {
+        console.log('Sedi della categoria non caricate', err);
+      } finally {
+        if (loading) loading.style.display = 'none';
+      }
+    }
+
     async function selectCategory(catId, wantedSiteId, wantedLabel, wantedService) {
       selectedCategoryId = catId;
       renderCategories();
+      await ensureCategorySites(catId);
       const site = fillPlaces(catId, wantedSiteId, wantedLabel);
       await fillServices(site ? site.id : null, wantedService !== undefined ? wantedService : (site && site.id === DEFAULT_SITE_ID ? DEFAULT_SERVICE : null));
       updateCurrentDisplay();
@@ -627,11 +717,18 @@
 
     const CATALOG_CACHE_KEY = 'codaqCatalogCache';
     const CATALOG_CACHE_MS = 6 * 60 * 60 * 1000;
+    const CATALOG_VERSION = 2;
+
+    function catalogUsable(c) {
+      return !!(c && c.version === CATALOG_VERSION && c.complete === true && Array.isArray(c.categories) &&
+        c.categories.length && c.categories.some((x) => x.enabled === true));
+    }
 
     function readCatalogCache() {
       try {
         const c = JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY) || 'null');
-        if (c && c.catalog && Date.now() - c.time < CATALOG_CACHE_MS) return c.catalog;
+        if (c && catalogUsable(c.catalog) && Date.now() - c.time < CATALOG_CACHE_MS) return c.catalog;
+        if (c) localStorage.removeItem(CATALOG_CACHE_KEY);
       } catch (err) {}
       return null;
     }
@@ -643,7 +740,10 @@
           catalog = cached;
         } else {
           await loadCatalog();
-          try { localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ time: Date.now(), catalog })); } catch (err) {}
+          // Salva solo un catalogo completo e con almeno una categoria attiva.
+          if (catalogUsable(catalog)) {
+            try { localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ time: Date.now(), catalog })); } catch (err) {}
+          }
         }
       } catch (err) {
         console.log('Catalogo CodaQ non disponibile', err);
