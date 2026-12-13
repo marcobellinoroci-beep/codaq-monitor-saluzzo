@@ -5,10 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CodaQ Monitor - Ospedale Civile Saluzzo</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; color: #333; }
     h1 { color: #0066cc; }
-    .info { background: #f0f8ff; padding: 1rem; border-radius: 8px; }
+    .info, .config { background: #f0f8ff; padding: 1.2rem; border-radius: 12px; margin: 1.5rem 0; }
+    .config { background: #f8f9fa; border: 1px solid #e0e0e0; }
+    label { display: block; margin: 0.8rem 0 0.3rem; font-weight: 600; }
+    select, button { padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem; }
+    button { background: #0066cc; color: white; border: none; cursor: pointer; margin-top: 1rem; }
+    button:hover { background: #0052a3; }
+    .status { margin-top: 1rem; padding: 0.8rem; border-radius: 8px; background: #e8f5e9; }
     a { color: #0066cc; }
+    #currentSettings { font-weight: bold; color: #0066cc; }
   </style>
 </head>
 <body>
@@ -17,19 +24,82 @@
   <p>Via Spielberg 58, 12037 Saluzzo (CN)</p>
   
   <div class="info">
-    <p><strong>Servizio monitorato:</strong> PRELIEVI</p>
+    <p><strong>Notifiche:</strong> solo sull'app (nessuna email)</p>
     <p>Questo repository è collegato a un'automazione che controlla periodicamente le disponibilità su <a href="https://book.codaq.it" target="_blank">book.codaq.it</a>.</p>
-    <p>Le notifiche arrivano tramite l'app/email quando si liberano nuovi slot interessanti (soprattutto al mattino presto).</p>
+    <p>Le notifiche arrivano <strong>direttamente sull'app</strong> quando si liberano nuovi slot interessanti.</p>
+  </div>
+
+  <div class="config">
+    <h3>Configura il monitoraggio</h3>
+    <p>Scegli il servizio e la frequenza. Le impostazioni vengono salvate in questo browser. Per applicarle all'automazione, scrivi a Grok con i valori scelti.</p>
+    
+    <label for="service">Servizio da monitorare</label>
+    <select id="service">
+      <option value="PRELIEVI">PRELIEVI</option>
+      <option value="DONAZIONE SANGUE">DONAZIONE SANGUE</option>
+      <option value="DONAZIONE PLASMA">DONAZIONE PLASMA</option>
+      <option value="ALTRO">Altro (specifica a Grok)</option>
+    </select>
+
+    <label for="frequency">Frequenza controlli</label>
+    <select id="frequency">
+      <option value="hourly">Ogni ora (24/7)</option>
+      <option value="every2h">Ogni 2 ore</option>
+      <option value="morning">Solo mattina (7:00-12:00)</option>
+      <option value="daytime">Orario diurno (7:00-19:00)</option>
+      <option value="daily">Una volta al giorno</option>
+    </select>
+
+    <button onclick="saveSettings()">Salva impostazioni</button>
+    <div id="status" class="status" style="display:none;"></div>
+    <p style="margin-top:1.5rem;"><strong>Impostazioni attuali:</strong> <span id="currentSettings">Caricamento...</span></p>
   </div>
   
   <h3>Come prenotare</h3>
   <ol>
     <li>Apri l'app CodaQ o vai su <a href="https://book.codaq.it" target="_blank">book.codaq.it</a></li>
     <li>Seleziona la località (Saluzzo / Ospedale Civile)</li>
-    <li>Scegli Sanità → Prelievi</li>
+    <li>Scegli Sanità → il servizio desiderato</li>
     <li>Prenota lo slot disponibile</li>
   </ol>
   
-  <p><em>Ultimo aggiornamento del sito: 13 dicembre 2026 - rebuild forzato</em></p>
+  <p><em>Ultimo aggiornamento del sito: 13 dicembre 2026</em></p>
+
+  <script>
+    const serviceSelect = document.getElementById('service');
+    const frequencySelect = document.getElementById('frequency');
+    const statusDiv = document.getElementById('status');
+    const currentSpan = document.getElementById('currentSettings');
+
+    function loadSettings() {
+      const saved = JSON.parse(localStorage.getItem('codaqSettings') || '{}');
+      if (saved.service) serviceSelect.value = saved.service;
+      if (saved.frequency) frequencySelect.value = saved.frequency;
+      updateCurrentDisplay();
+    }
+
+    function updateCurrentDisplay() {
+      const s = serviceSelect.options[serviceSelect.selectedIndex].text;
+      const f = frequencySelect.options[frequencySelect.selectedIndex].text;
+      currentSpan.textContent = s + ' — ' + f;
+    }
+
+    function saveSettings() {
+      const settings = {
+        service: serviceSelect.value,
+        frequency: frequencySelect.value,
+        serviceLabel: serviceSelect.options[serviceSelect.selectedIndex].text,
+        frequencyLabel: frequencySelect.options[frequencySelect.selectedIndex].text
+      };
+      localStorage.setItem('codaqSettings', JSON.stringify(settings));
+      statusDiv.style.display = 'block';
+      statusDiv.innerHTML = '<strong>Impostazioni salvate!</strong><br>Per applicarle all\'automazione, scrivi a Grok: "Imposta servizio ' + settings.serviceLabel + ' e frequenza ' + settings.frequencyLabel + '".';
+      updateCurrentDisplay();
+    }
+
+    serviceSelect.addEventListener('change', updateCurrentDisplay);
+    frequencySelect.addEventListener('change', updateCurrentDisplay);
+    loadSettings();
+  </script>
 </body>
 </html>
