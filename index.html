@@ -46,6 +46,12 @@
       opacity: 0.9;
       font-size: 1rem;
     }
+    header p.creator {
+      margin: 0.35rem 0 0;
+      font-size: 0.8rem;
+      opacity: 0.7;
+      color: rgba(255,255,255,0.75);
+    }
     .container {
       max-width: 720px;
       margin: 2rem auto;
@@ -164,6 +170,61 @@
       width: auto;
     }
     .notice button:hover { background: rgba(0,0,0,0.05); transform: none; }
+    .cat-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      margin-top: 0.2rem;
+    }
+    .cat-item {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      margin: 0;
+      padding: 0.7rem 1rem;
+      border-radius: 12px;
+      border: 1.5px solid #dee2e6;
+      background: #ffffff;
+      color: var(--text);
+      font-weight: 600;
+      text-align: left;
+    }
+    .cat-item:hover { background: #f0f6ff; transform: none; }
+    .cat-item.selected {
+      border-color: var(--primary);
+      background: #eaf3ff;
+      box-shadow: 0 0 0 3px rgba(0,102,204,0.1);
+    }
+    .cat-item:disabled, .cat-item:disabled:hover {
+      background: #f1f3f5;
+      color: #adb5bd;
+      border-color: #e9ecef;
+      cursor: not-allowed;
+      transform: none;
+    }
+    .cat-icon {
+      width: 2.1rem;
+      height: 2.1rem;
+      border-radius: 50%;
+      background: #eaf3ff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-right: 0.8rem;
+      font-size: 1.1rem;
+      flex: none;
+    }
+    .cat-item:disabled .cat-icon { background: #e9ecef; filter: grayscale(1); opacity: 0.6; }
+    .cat-name { flex: 1; text-transform: uppercase; letter-spacing: 0.02em; }
+    .cat-chevron { color: var(--primary); font-size: 1.4rem; line-height: 1; }
+    .cat-item:disabled .cat-chevron { visibility: hidden; }
+    .cat-loading { color: var(--muted); font-size: 0.95rem; margin: 0.3rem 0; }
+    .site-footer {
+      text-align: center;
+      padding: 0 1rem 1.5rem;
+      color: var(--muted);
+      font-size: 0.8rem;
+    }
     footer {
       text-align: center;
       padding: 2rem 1rem;
@@ -176,6 +237,7 @@
   <header>
     <h1>CodaQ Monitor</h1>
     <p>Avvisi personalizzati per le prenotazioni ASL</p>
+    <p class="creator">Creato da Bellino Roci Marco</p>
   </header>
 
   <div class="container">
@@ -186,7 +248,12 @@
 
     <div class="card" id="configBox">
       <h3>Configura il monitoraggio</h3>
-      
+
+      <label>Categoria</label>
+      <div id="categoryList" class="cat-list" role="listbox" aria-label="Categoria">
+        <p class="cat-loading" id="categoryLoading">Caricamento categorie…</p>
+      </div>
+
       <label for="place">Posto / Ospedale</label>
       <select id="place">
         <option value="Ospedale Civile di Saluzzo">Ospedale Civile di Saluzzo</option>
@@ -208,6 +275,7 @@
       <label for="frequency">Frequenza controlli</label>
       <select id="frequency">
         <option value="60">Ogni ora</option>
+        <option value="10">Ogni 10 minuti</option>
         <option value="30">Ogni 30 minuti</option>
         <option value="120">Ogni 2 ore</option>
         <option value="morning">Solo mattina</option>
@@ -244,6 +312,8 @@
   <footer>
     Monitoraggio personale • Tutto gestito da questa pagina • v1.1
   </footer>
+
+  <div class="site-footer">Sito creato da Bellino Roci Marco · © 2026 Tutti i diritti riservati</div>
 
   <script>
     const placeSelect = document.getElementById('place');
@@ -326,8 +396,297 @@
       startLocalChecks();
     }
 
+    // ---- Catalogo CodaQ (categorie, posti, servizi) ----
+    const CQ_API = 'https://service.codaq.it/api/webbook/';
+    const CATEGORY_ICONS = {
+      1: '💊', 2: '💶', 3: '✉️', 4: '🛒', 5: '📱', 6: '🩺', 7: '🏥',
+      8: '🤝', 9: '🏆', 10: '🏛️', 11: '💡', 12: '🚌', 13: '🛍️', 14: '🏦'
+    };
+    const DEFAULT_CATEGORY_ID = 7; // sanita'
+    const DEFAULT_SITE_ID = 1001110; // Ospedale Civile, Saluzzo
+    const DEFAULT_PLACE_LABEL = 'Ospedale Civile di Saluzzo';
+    const DEFAULT_SERVICE = 'PRELIEVI';
+    // Nomi salvati dalle versioni precedenti -> sede CodaQ corrispondente
+    const LEGACY_PLACE_SITE = { 'Ospedale Civile di Saluzzo': 1001110, 'Alba': 1001602, 'Bra': 1001603 };
+
+    let catalog = null; // { categories: [{id,name,enabled}], sitesByCategory: {catId: [site]} }
+    let selectedCategoryId = null;
+    let pendingSaved = null;
+
+    async function cqPut(path, params) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      let response;
+      try {
+        response = await fetch(CQ_API + path, {
+          method: 'PUT',
+          body: new URLSearchParams(params || {}),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      if (!data || data.code !== 'OK') throw new Error('Risposta CodaQ non valida');
+      return data.result || [];
+    }
+
+    async function mapLimit(items, limit, fn) {
+      const out = new Array(items.length);
+      let next = 0;
+      async function worker() {
+        while (next < items.length) {
+          const i = next++;
+          out[i] = await fn(items[i], i);
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+      return out;
+    }
+
+    function siteLabel(site) {
+      if (site.id === DEFAULT_SITE_ID) return DEFAULT_PLACE_LABEL;
+      if (site.name === site.place) return site.name;
+      return site.name + ' — ' + site.place;
+    }
+
+    async function loadCatalog() {
+      const places = await cqPut('place/list');
+      const perPlace = await mapLimit(places, 8, async (place) => {
+        try {
+          return { place, cats: await cqPut('place/category/list', { place: place.id }) };
+        } catch (err) {
+          return { place, cats: [] };
+        }
+      });
+      const categories = new Map();
+      const candidates = new Map(); // catId -> [place]
+      for (const { place, cats } of perPlace) {
+        for (const c of cats) {
+          if (!categories.has(c.id)) categories.set(c.id, { id: c.id, name: c.name, enabled: false });
+          if ((c.services || 0) > 0) {
+            if (!candidates.has(c.id)) candidates.set(c.id, []);
+            candidates.get(c.id).push(place);
+          }
+        }
+      }
+      const sitesByCategory = {};
+      for (const [catId, catPlaces] of candidates) {
+        const lists = await mapLimit(catPlaces, 8, async (place) => {
+          try {
+            const sites = await cqPut('place/site/list', { place: place.id, category: catId });
+            return sites.map((site) => Object.assign({}, site, { place: site.place || place.name, placeId: place.id, categoryId: catId }));
+          } catch (err) {
+            return [];
+          }
+        });
+        const sites = lists.flat();
+        sites.sort((a, b) => siteLabel(a).localeCompare(siteLabel(b), 'it'));
+        sitesByCategory[catId] = sites;
+        if (sites.length) categories.get(catId).enabled = true;
+      }
+      const order = [1, 7, 12];
+      const list = Array.from(categories.values()).sort((a, b) => {
+        const ia = order.indexOf(a.id), ib = order.indexOf(b.id);
+        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        return a.name.localeCompare(b.name, 'it');
+      });
+      catalog = { categories: list, sitesByCategory };
+    }
+
+    function renderCategories() {
+      const box = document.getElementById('categoryList');
+      box.innerHTML = '';
+      for (const c of catalog.categories) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cat-item' + (c.id === selectedCategoryId ? ' selected' : '');
+        btn.disabled = !c.enabled;
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', c.id === selectedCategoryId ? 'true' : 'false');
+        btn.dataset.categoryId = c.id;
+        const icon = document.createElement('span');
+        icon.className = 'cat-icon';
+        icon.textContent = CATEGORY_ICONS[c.id] || '📌';
+        const name = document.createElement('span');
+        name.className = 'cat-name';
+        name.textContent = c.name;
+        const chev = document.createElement('span');
+        chev.className = 'cat-chevron';
+        chev.textContent = '›';
+        btn.append(icon, name, chev);
+        if (c.enabled) btn.addEventListener('click', () => selectCategory(c.id, null, null));
+        box.appendChild(btn);
+      }
+    }
+
+    function fillPlaces(catId, wantedSiteId, wantedLabel) {
+      const sites = (catalog.sitesByCategory[catId] || []);
+      placeSelect.innerHTML = '';
+      for (const site of sites) {
+        const opt = document.createElement('option');
+        opt.value = siteLabel(site);
+        opt.textContent = siteLabel(site);
+        opt.dataset.siteId = site.id;
+        placeSelect.appendChild(opt);
+      }
+      let chosen = null;
+      if (wantedSiteId) chosen = sites.find((x) => x.id === wantedSiteId);
+      if (!chosen && wantedLabel) {
+        chosen = sites.find((x) => siteLabel(x) === wantedLabel || x.name === wantedLabel);
+      }
+      if (!chosen && catId === DEFAULT_CATEGORY_ID) chosen = sites.find((x) => x.id === DEFAULT_SITE_ID);
+      if (!chosen) chosen = sites[0];
+      if (chosen) placeSelect.value = siteLabel(chosen);
+      // Impostazione salvata di una sede non presente nel catalogo: la manteniamo visibile.
+      if (!chosen && wantedLabel) {
+        const opt = document.createElement('option');
+        opt.value = wantedLabel;
+        opt.textContent = wantedLabel;
+        placeSelect.appendChild(opt);
+        placeSelect.value = wantedLabel;
+      } else if (wantedLabel && chosen && siteLabel(chosen) !== wantedLabel && !sites.some((x) => siteLabel(x) === wantedLabel) && LEGACY_PLACE_SITE[wantedLabel] === undefined && wantedSiteId === undefined) {
+        // niente
+      }
+      return chosen || null;
+    }
+
+    function currentSiteId() {
+      const opt = placeSelect.options[placeSelect.selectedIndex];
+      return opt && opt.dataset.siteId ? parseInt(opt.dataset.siteId, 10) : null;
+    }
+
+    async function fillServices(siteId, wantedService) {
+      let services = [];
+      if (siteId) {
+        try {
+          services = await cqPut('service/list', { site: siteId });
+        } catch (err) {
+          services = [];
+        }
+      }
+      serviceSelect.innerHTML = '';
+      for (const sv of services) {
+        const opt = document.createElement('option');
+        opt.value = sv.name;
+        opt.textContent = sv.name;
+        opt.dataset.serviceId = sv.id;
+        serviceSelect.appendChild(opt);
+      }
+      const wanted = (wantedService || '').toLowerCase();
+      let chosen = services.find((x) => x.name.toLowerCase() === wanted);
+      if (!chosen && !wantedService) chosen = services.find((x) => x.name.toLowerCase() === DEFAULT_SERVICE.toLowerCase());
+      if (!chosen && wantedService && siteId === null) {
+        // sede salvata non in catalogo: conserva il servizio salvato
+      }
+      if (chosen) {
+        serviceSelect.value = chosen.name;
+      } else if (wantedService && !services.length) {
+        const opt = document.createElement('option');
+        opt.value = wantedService;
+        opt.textContent = wantedService;
+        serviceSelect.appendChild(opt);
+      } else if (!chosen && services.length) {
+        serviceSelect.selectedIndex = 0;
+      }
+    }
+
+    async function selectCategory(catId, wantedSiteId, wantedLabel, wantedService) {
+      selectedCategoryId = catId;
+      renderCategories();
+      const site = fillPlaces(catId, wantedSiteId, wantedLabel);
+      await fillServices(site ? site.id : null, wantedService !== undefined ? wantedService : (site && site.id === DEFAULT_SITE_ID ? DEFAULT_SERVICE : null));
+      updateCurrentDisplay();
+    }
+
+    function findSavedSite(saved) {
+      if (!catalog) return null;
+      if (saved.siteId) {
+        for (const sites of Object.values(catalog.sitesByCategory)) {
+          const hit = sites.find((x) => x.id === saved.siteId);
+          if (hit) return hit;
+        }
+      }
+      if (saved.place && LEGACY_PLACE_SITE[saved.place]) {
+        const id = LEGACY_PLACE_SITE[saved.place];
+        for (const sites of Object.values(catalog.sitesByCategory)) {
+          const hit = sites.find((x) => x.id === id);
+          if (hit) return hit;
+        }
+      }
+      if (saved.place) {
+        for (const sites of Object.values(catalog.sitesByCategory)) {
+          const hit = sites.find((x) => siteLabel(x) === saved.place || x.name === saved.place);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+
+    const CATALOG_CACHE_KEY = 'codaqCatalogCache';
+    const CATALOG_CACHE_MS = 6 * 60 * 60 * 1000;
+
+    function readCatalogCache() {
+      try {
+        const c = JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY) || 'null');
+        if (c && c.catalog && Date.now() - c.time < CATALOG_CACHE_MS) return c.catalog;
+      } catch (err) {}
+      return null;
+    }
+
+    async function initCatalog() {
+      try {
+        const cached = readCatalogCache();
+        if (cached) {
+          catalog = cached;
+        } else {
+          await loadCatalog();
+          try { localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ time: Date.now(), catalog })); } catch (err) {}
+        }
+      } catch (err) {
+        console.log('Catalogo CodaQ non disponibile', err);
+        const loading = document.getElementById('categoryLoading');
+        if (loading) loading.textContent = 'Categorie non disponibili al momento: restano le scelte predefinite.';
+        return;
+      }
+      const saved = pendingSaved || {};
+      const savedSite = findSavedSite(saved);
+      let catId = null;
+      if (savedSite) catId = savedSite.categoryId;
+      else if (saved.categoryId && catalog.sitesByCategory[saved.categoryId] && catalog.sitesByCategory[saved.categoryId].length) catId = saved.categoryId;
+      else catId = DEFAULT_CATEGORY_ID;
+      const wantedLabel = savedSite ? null : (saved.place || null);
+      await selectCategory(
+        catId,
+        savedSite ? savedSite.id : (saved.place ? undefined : DEFAULT_SITE_ID),
+        wantedLabel,
+        saved.service || (savedSite || !saved.place ? DEFAULT_SERVICE : null)
+      );
+      if (saved.place && !savedSite && wantedLabel) {
+        // sede salvata non trovata: mostrala comunque come scelta salvata
+        if (!Array.from(placeSelect.options).some((o) => o.value === wantedLabel)) {
+          const opt = document.createElement('option');
+          opt.value = wantedLabel;
+          opt.textContent = wantedLabel;
+          placeSelect.appendChild(opt);
+        }
+        placeSelect.value = wantedLabel;
+        if (saved.service && !Array.from(serviceSelect.options).some((o) => o.value === saved.service)) {
+          const opt = document.createElement('option');
+          opt.value = saved.service;
+          opt.textContent = saved.service;
+          serviceSelect.appendChild(opt);
+        }
+        if (saved.service) serviceSelect.value = saved.service;
+        updateCurrentDisplay();
+      }
+    }
+
     function loadSettings() {
       const saved = JSON.parse(localStorage.getItem('codaqSettings') || '{}');
+      pendingSaved = saved;
       if (saved.place) placeSelect.value = saved.place;
       if (saved.service) serviceSelect.value = saved.service;
       if (saved.frequency) frequencySelect.value = saved.frequency;
@@ -352,6 +711,8 @@
         frequency: frequencySelect.value,
         active: true
       };
+      if (selectedCategoryId) settings.categoryId = selectedCategoryId;
+      if (currentSiteId()) settings.siteId = currentSiteId();
       const iosHomeHint = 'Su iPhone le notifiche funzionano solo se aggiungi il sito alla schermata Home: tocca Condividi, poi «Aggiungi alla schermata Home», e apri CodaQ Monitor dall\'icona.';
 
       // iPhone/iPad aperto da Safari: le notifiche web non sono disponibili fuori dalla schermata Home.
@@ -402,19 +763,33 @@
       });
     }
 
+    function checkIntervalMs() {
+      const v = frequencySelect.value;
+      if (v === 'morning' || v === 'day') return 60000;
+      const minutes = parseInt(v, 10);
+      return (minutes > 0 ? minutes : 1) * 60000;
+    }
+
     function startLocalChecks() {
       if (checkInterval) clearInterval(checkInterval);
       checkInterval = setInterval(() => {
         if (notificationsSupported() && Notification.permission === 'granted' && monitorStatus.textContent === 'Attivo') {
           console.log('Controllo periodico attivo');
         }
-      }, 60000);
+      }, checkIntervalMs());
     }
 
-    placeSelect.addEventListener('change', updateCurrentDisplay);
+    placeSelect.addEventListener('change', async () => {
+      if (catalog) await fillServices(currentSiteId(), null);
+      updateCurrentDisplay();
+    });
     serviceSelect.addEventListener('change', updateCurrentDisplay);
-    frequencySelect.addEventListener('change', updateCurrentDisplay);
+    frequencySelect.addEventListener('change', () => {
+      updateCurrentDisplay();
+      if (checkInterval) startLocalChecks();
+    });
     loadSettings();
+    initCatalog();
     if (localStorage.getItem('codaqSettings') && JSON.parse(localStorage.getItem('codaqSettings')).active) {
       startLocalChecks();
     }
