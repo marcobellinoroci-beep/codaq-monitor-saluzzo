@@ -1,0 +1,44 @@
+name: Controllo avvisi personali CodaQ
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codaq-cron
+  cancel-in-progress: false
+
+jobs:
+  cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Chiama il controllo sul server
+        env:
+          CODAQ_API_URL: ${{ secrets.CODAQ_API_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$CODAQ_API_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::warning::Mancano i secrets CODAQ_API_URL o CRON_SECRET: controllo saltato."
+            exit 0
+          fi
+          url="\${CODAQ_API_URL%/}/cron"
+          # Il servizio gratuito può essere in standby: timeout lungo e un nuovo tentativo.
+          for attempt in 1 2; do
+            if out=$(curl -sS -m 120 -X POST -H "X-Cron-Secret: $CRON_SECRET" -w '\n%{http_code}' "$url"); then
+              code=$(echo "$out" | tail -n1)
+              body=$(echo "$out" | sed '$d')
+              echo "Tentativo $attempt: HTTP $code"
+              echo "$body"
+              if [ "$code" = "200" ]; then exit 0; fi
+            else
+              echo "Tentativo $attempt: nessuna risposta (timeout o errore di rete)."
+            fi
+            sleep 10
+          done
+          echo "::warning::Controllo non riuscito dopo 2 tentativi."
+          exit 0
