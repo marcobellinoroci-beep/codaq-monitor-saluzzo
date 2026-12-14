@@ -42,7 +42,7 @@ ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://marcobellinoroci-beep
 PAGES_URL = "https://marcobellinoroci-beep.github.io/codaq-monitor-saluzzo/"
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", PAGES_URL)
 
-FREQUENCIES = {"10", "30", "60", "120", "morning", "day"}
+FREQUENCIES = {"1", "10", "30", "60", "120", "morning", "day"}
 OTP_TTL_MIN = 10
 OTP_MAX_ATTEMPTS = 5
 OTP_MAX_PER_PHONE_DAY = 3
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS codaq.users (
   site_id INTEGER,
   site_name TEXT,
   service TEXT,
-  frequency TEXT NOT NULL DEFAULT '10',
+  frequency TEXT NOT NULL DEFAULT '1',
   active BOOLEAN NOT NULL DEFAULT FALSE,
   paused BOOLEAN NOT NULL DEFAULT FALSE,
   phone TEXT,
@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS codaq.otp (
 );
 CREATE INDEX IF NOT EXISTS otp_phone_idx ON codaq.otp(phone, created_at);
 CREATE INDEX IF NOT EXISTS otp_user_idx ON codaq.otp(user_id, created_at);
+ALTER TABLE codaq.users ALTER COLUMN frequency SET DEFAULT '1';
 CREATE TABLE IF NOT EXISTS codaq.rate (
   key TEXT PRIMARY KEY,
   window_start TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -294,7 +295,7 @@ def send_push(subscription, payload):
         return True
     except Exception as err:
         code = getattr(getattr(err, "response", None), "status_code", None)
-        log.warning("Invio push non riuscito%s", (" (HTTP %s)" % code) if code else "")
+        log.warning("Invio push non riuscito%s (%s)", (" (HTTP %s)" % code) if code else "", type(err).__name__)
         return "gone" if code in (404, 410) else False
 
 
@@ -304,7 +305,7 @@ class SettingsIn(BaseModel):
     site_id: Optional[int] = None
     site_name: str = Field(min_length=1, max_length=200)
     service: str = Field(min_length=1, max_length=200)
-    frequency: str = "10"
+    frequency: str = "1"
     active: bool = True
 
 
@@ -354,7 +355,7 @@ def me(authorization: Optional[str] = Header(None)):
 @app.put("/api/settings")
 def settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
     ensure_schema()
-    freq = body.frequency if body.frequency in FREQUENCIES else "10"
+    freq = body.frequency if body.frequency in FREQUENCIES else "1"
     with db() as conn:
         u = get_user(conn, authorization)
         changed = (u["site_id"], u["site_name"], (u["service"] or "").lower()) != (body.site_id, body.site_name, body.service.lower())
@@ -472,6 +473,96 @@ def resume(authorization: Optional[str] = Header(None)):
     return _set_paused(authorization, False)
 
 
+@app.post("/api/push/test")
+async def push_test(authorization: Optional[str] = Header(None)):
+    """Invia una notifica push di prova al dispositivo dell'utente autenticato."""
+    ensure_schema()
+    with db() as conn:
+        u = get_user(conn, authorization)
+        if not bump_rate(conn, "pushtest:" + u["id"], 5, 600):
+            raise HTTPException(status_code=429, detail="Troppe notifiche di prova, riprova tra qualche minuto")
+        sub = u["push_subscription"]
+    if not sub:
+        raise HTTPException(status_code=400, detail="Notifiche non attive su questo dispositivo: premi «Attiva notifiche»")
+    if not env("VAPID_PRIVATE_KEY"):
+        raise HTTPException(status_code=503, detail="Notifiche push non configurate sul server")
+    res = await asyncio.to_thread(send_push, sub, {
+        "title": "CodaQ Monitor: notifica di prova",
+        "body": "Le notifiche funzionano anche ad app chiusa. Quando si libera un posto per " + (u["service"] or "il servizio scelto") + " riceverai un avviso così.",
+        "url": PAGES_URL, "tag": "codaq-prova"})
+    if res is True:
+        log.info("Push di prova inviata all'utente %s", u["id"])
+        return {"ok": True}
+    if res == "gone":
+        with db() as conn:
+            conn.execute("UPDATE codaq.users SET push_subscription=NULL WHERE id=%s", (u["id"],))
+        raise HTTPException(status_code=410, detail="Iscrizione alle notifiche scaduta: premi «Attiva notifiche» di nuovo")
+    raise HTTPException(status_code=502, detail="Invio della notifica di prova non riuscito")
+
+
+@app.post("/cron")
+async def cron(x_cron_secret: Optional[str] = Header(None)):
+    secret = env("CRON_SECRET")
+    if not secret or not x_cron_secret or not hmac.compare_digest(secret, x_cron_secret):
+        raise HTTPException(status_code=401, detail="Non autorizzato")
+    return await run_check()
+
+
+# ---------------- ciclo interno (ogni minuto) + keep-alive ----------------
+
+CHECK_INTERVAL_SEC = int(os.environ.get("CHECK_INTERVAL_SEC", "60"))
+KEEPALIVE_INTERVAL_SEC = int(os.environ.get("KEEPALIVE_INTERVAL_SEC", "240"))
+SELF_URL = env("RENDER_EXTERNAL_URL", "https://codaq-monitor.onrender.com").rstrip("/")
+_bg_tasks = []
+
+
+async def checker_loop():
+    await asyncio.sleep(5)
+    while True:
+        started = time.monotonic()
+        try:
+            summary = await run_check()
+            if summary.get("push_sent") or summary.get("errors"):
+                log.info("ciclo interno: %s", json.dumps(summary))
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            log.warning("Ciclo interno: errore %s", type(err).__name__)
+        await asyncio.sleep(max(5, CHECK_INTERVAL_SEC - (time.monotonic() - started)))
+
+
+async def keepalive_loop():
+    """Chiama il proprio URL pubblico ogni ~4 minuti: conta come traffico in ingresso e impedisce lo standby del piano gratuito."""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.get(SELF_URL + "/health", headers={"User-Agent": "codaq-monitor-keepalive"})
+                if r.status_code != 200:
+                    log.warning("Keep-alive: HTTP %s", r.status_code)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            log.warning("Keep-alive non riuscito (%s)", type(err).__name__)
+        await asyncio.sleep(KEEPALIVE_INTERVAL_SEC)
+
+
+@app.on_event("startup")
+async def _start_background_tasks():
+    if env("DISABLE_INTERNAL_LOOP") == "1":
+        return
+    _bg_tasks.append(asyncio.create_task(checker_loop()))
+    if env("DISABLE_KEEPALIVE") != "1":
+        _bg_tasks.append(asyncio.create_task(keepalive_loop()))
+    log.info("Ciclo interno avviato: controllo ogni %s s, keep-alive ogni %s s", CHECK_INTERVAL_SEC, KEEPALIVE_INTERVAL_SEC)
+
+
+@app.on_event("shutdown")
+async def _stop_background_tasks():
+    for t in _bg_tasks:
+        t.cancel()
+
+
 @app.delete("/api/me")
 def delete_me(authorization: Optional[str] = Header(None)):
     ensure_schema()
@@ -494,7 +585,7 @@ async def cq_services(client, site_id):
 
 def frequency_due(u, now_rome):
     last = u["last_checked_at"]
-    freq = u["frequency"] or "10"
+    freq = u["frequency"] or "1"
     if freq == "morning":
         if not (6 <= now_rome.hour < 13):
             return False
@@ -506,19 +597,27 @@ def frequency_due(u, now_rome):
     try:
         minutes = int(freq)
     except ValueError:
-        minutes = 10
+        minutes = 1
     if last is None:
         return True
+    if minutes <= 1:
+        # ogni minuto: piccola tolleranza per la durata del giro
+        return (now_utc() - last) >= timedelta(seconds=50)
     # tolleranza di 1 minuto per i ritardi del cron
     return (now_utc() - last) >= timedelta(minutes=minutes) - timedelta(minutes=1)
 
 
-@app.post("/cron")
-async def cron(x_cron_secret: Optional[str] = Header(None)):
-    secret = env("CRON_SECRET")
-    if not secret or not x_cron_secret or not hmac.compare_digest(secret, x_cron_secret):
-        raise HTTPException(status_code=401, detail="Non autorizzato")
-    ensure_schema()
+_check_lock = asyncio.Lock()
+
+
+async def run_check():
+    """Un giro di controllo per tutti gli utenti attivi (usato da /cron e dal ciclo interno)."""
+    async with _check_lock:
+        return await _run_check_locked()
+
+
+async def _run_check_locked():
+    await asyncio.to_thread(ensure_schema)
     with db() as conn:
         users = conn.execute(
             "SELECT * FROM codaq.users WHERE active=TRUE AND paused=FALSE AND site_id IS NOT NULL AND service IS NOT NULL"
@@ -558,12 +657,8 @@ async def cron(x_cron_secret: Optional[str] = Header(None)):
                         conn.execute("UPDATE codaq.users SET last_checked_at=now(), last_signature=%s WHERE id=%s",
                                      (signature if slots > 0 else "", u["id"]))
                     continue
-                sms_ok = False
+                sms_ok = False  # SMS disattivati: gli avvisi usano solo le notifiche push.
                 push_ok = False
-                if u["phone_verified"] and u["phone"]:
-                    sms_ok = await skebby_send([u["phone"]], build_alert_sms(svc.get("name") or u["service"], u["site_name"] or "", slots, first_book))
-                    if sms_ok:
-                        summary["sms_sent"] += 1
                 if u["push_subscription"]:
                     posti = "1 posto disponibile" if slots == 1 else "%d posti disponibili" % slots
                     body = "%s — %s: %s" % (str(svc.get("name") or u["service"]).upper(), u["site_name"] or "", posti)
