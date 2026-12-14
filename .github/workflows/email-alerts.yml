@@ -1,0 +1,76 @@
+name: Avvisi email disponibilità CodaQ
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: codaq-email-alerts
+  cancel-in-progress: false
+
+env:
+  # Sede e servizio da controllare (modificabili qui)
+  CQ_SITE_ID: '1001110'
+  CQ_SITE_NAME: 'Ospedale Civile di Saluzzo'
+  CQ_SERVICE: 'PRELIEVI'
+  STATE_FILE: .monitor-state/state.json
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Scarica il codice
+        uses: actions/checkout@v4
+
+      - name: Recupera l'ultimo stato (branch monitor-state)
+        run: |
+          mkdir -p .monitor-state
+          if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin monitor-state
+            git show FETCH_HEAD:state.json > .monitor-state/state.json 2>/dev/null || echo '{}' > .monitor-state/state.json
+          else
+            echo "Branch monitor-state non ancora presente: primo controllo."
+            echo '{}' > .monitor-state/state.json
+          fi
+          cp .monitor-state/state.json .monitor-state/state.before.json
+
+      - name: Controlla disponibilità e invia email se serve
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python3 scripts/check_codaq_email.py
+
+      - name: Salva lo stato (branch monitor-state)
+        if: always()
+        run: |
+          if [ ! -f .monitor-state/state.json ]; then
+            echo "Nessuno stato da salvare."
+            exit 0
+          fi
+          # Confronta senza l'orario dell'ultimo controllo, per non creare commit inutili.
+          strip() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d.pop('last_check_utc',None); print(json.dumps(d,sort_keys=True))" "$1" 2>/dev/null || echo '{}'; }
+          if [ "$(strip .monitor-state/state.json)" = "$(strip .monitor-state/state.before.json)" ]; then
+            echo "Stato invariato: nessun salvataggio."
+            exit 0
+          fi
+          cp .monitor-state/state.json /tmp/state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin monitor-state
+            git checkout -B monitor-state FETCH_HEAD
+          else
+            git checkout --orphan monitor-state
+            git rm -rfq . || true
+          fi
+          cp /tmp/state.json state.json
+          git add state.json
+          git commit -m "Aggiorna stato monitor CodaQ" >/dev/null
+          git push origin monitor-state
+          echo "Stato salvato su monitor-state."
