@@ -1,8 +1,8 @@
 name: Avvisi SMS e push disponibilità CodaQ
 
+# Disattivato: gli avvisi personali multi-utente passano dal server (workflow cron-check.yml).
+# Resta solo l'avvio manuale per eventuali prove del vecchio controllo a destinatario singolo.
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:
