@@ -311,8 +311,9 @@
 
       <label for="frequency">Frequenza controlli</label>
       <select id="frequency">
-        <option value="60">Ogni ora</option>
+        <option value="1" selected>Ogni minuto</option>
         <option value="10">Ogni 10 minuti</option>
+        <option value="60">Ogni ora</option>
         <option value="30">Ogni 30 minuti</option>
         <option value="120">Ogni 2 ore</option>
         <option value="morning">Solo mattina</option>
@@ -339,7 +340,7 @@
 
     <div class="card mu-box" id="myAlertsBox">
       <h3>I miei avvisi</h3>
-      <p>Ricevi una <strong>notifica sul telefono</strong> quando si libera un posto per <strong>la sede e il servizio scelti qui sopra</strong>, anche ad app chiusa. Il server controlla la disponibilità ogni 10 minuti.</p>
+      <p>Ricevi una <strong>notifica sul telefono</strong> quando si libera un posto per <strong>la sede e il servizio scelti qui sopra</strong>, anche ad app chiusa. Il server controlla la disponibilità ogni minuto.</p>
 
       <div class="mu-actions" id="pushControls">
         <button type="button" id="pushOnBtn" onclick="pushTurnOn()">Attiva notifiche</button>
@@ -1199,7 +1200,7 @@
           site_id: currentSiteId() || saved.siteId || DEFAULT_SITE_ID,
           site_name: placeSelect.value || DEFAULT_PLACE_LABEL,
           service: serviceSelect.value || DEFAULT_SERVICE,
-          frequency: frequencySelect.value || '10',
+          frequency: frequencySelect.value || '1',
           active: active !== undefined ? !!active : !!saved.active
         };
         muRender(await muFetch('/api/settings', { method: 'PUT', body: JSON.stringify(body) }));

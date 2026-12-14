@@ -42,7 +42,7 @@ ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://marcobellinoroci-beep
 PAGES_URL = "https://marcobellinoroci-beep.github.io/codaq-monitor-saluzzo/"
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", PAGES_URL)
 
-FREQUENCIES = {"10", "30", "60", "120", "morning", "day"}
+FREQUENCIES = {"1", "10", "30", "60", "120", "morning", "day"}
 OTP_TTL_MIN = 10
 OTP_MAX_ATTEMPTS = 5
 OTP_MAX_PER_PHONE_DAY = 3
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS codaq.users (
   site_id INTEGER,
   site_name TEXT,
   service TEXT,
-  frequency TEXT NOT NULL DEFAULT '10',
+  frequency TEXT NOT NULL DEFAULT '1',
   active BOOLEAN NOT NULL DEFAULT FALSE,
   paused BOOLEAN NOT NULL DEFAULT FALSE,
   phone TEXT,
@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS codaq.otp (
 );
 CREATE INDEX IF NOT EXISTS otp_phone_idx ON codaq.otp(phone, created_at);
 CREATE INDEX IF NOT EXISTS otp_user_idx ON codaq.otp(user_id, created_at);
+ALTER TABLE codaq.users ALTER COLUMN frequency SET DEFAULT '1';
 CREATE TABLE IF NOT EXISTS codaq.rate (
   key TEXT PRIMARY KEY,
   window_start TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -304,7 +305,7 @@ class SettingsIn(BaseModel):
     site_id: Optional[int] = None
     site_name: str = Field(min_length=1, max_length=200)
     service: str = Field(min_length=1, max_length=200)
-    frequency: str = "10"
+    frequency: str = "1"
     active: bool = True
 
 
@@ -354,7 +355,7 @@ def me(authorization: Optional[str] = Header(None)):
 @app.put("/api/settings")
 def settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
     ensure_schema()
-    freq = body.frequency if body.frequency in FREQUENCIES else "10"
+    freq = body.frequency if body.frequency in FREQUENCIES else "1"
     with db() as conn:
         u = get_user(conn, authorization)
         changed = (u["site_id"], u["site_name"], (u["service"] or "").lower()) != (body.site_id, body.site_name, body.service.lower())
@@ -499,6 +500,69 @@ async def push_test(authorization: Optional[str] = Header(None)):
     raise HTTPException(status_code=502, detail="Invio della notifica di prova non riuscito")
 
 
+@app.post("/cron")
+async def cron(x_cron_secret: Optional[str] = Header(None)):
+    secret = env("CRON_SECRET")
+    if not secret or not x_cron_secret or not hmac.compare_digest(secret, x_cron_secret):
+        raise HTTPException(status_code=401, detail="Non autorizzato")
+    return await run_check()
+
+
+# ---------------- ciclo interno (ogni minuto) + keep-alive ----------------
+
+CHECK_INTERVAL_SEC = int(os.environ.get("CHECK_INTERVAL_SEC", "60"))
+KEEPALIVE_INTERVAL_SEC = int(os.environ.get("KEEPALIVE_INTERVAL_SEC", "240"))
+SELF_URL = env("RENDER_EXTERNAL_URL", "https://codaq-monitor.onrender.com").rstrip("/")
+_bg_tasks = []
+
+
+async def checker_loop():
+    await asyncio.sleep(5)
+    while True:
+        started = time.monotonic()
+        try:
+            summary = await run_check()
+            if summary.get("push_sent") or summary.get("errors"):
+                log.info("ciclo interno: %s", json.dumps(summary))
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            log.warning("Ciclo interno: errore %s", type(err).__name__)
+        await asyncio.sleep(max(5, CHECK_INTERVAL_SEC - (time.monotonic() - started)))
+
+
+async def keepalive_loop():
+    """Chiama il proprio URL pubblico ogni ~4 minuti: conta come traffico in ingresso e impedisce lo standby del piano gratuito."""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.get(SELF_URL + "/health", headers={"User-Agent": "codaq-monitor-keepalive"})
+                if r.status_code != 200:
+                    log.warning("Keep-alive: HTTP %s", r.status_code)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            log.warning("Keep-alive non riuscito (%s)", type(err).__name__)
+        await asyncio.sleep(KEEPALIVE_INTERVAL_SEC)
+
+
+@app.on_event("startup")
+async def _start_background_tasks():
+    if env("DISABLE_INTERNAL_LOOP") == "1":
+        return
+    _bg_tasks.append(asyncio.create_task(checker_loop()))
+    if env("DISABLE_KEEPALIVE") != "1":
+        _bg_tasks.append(asyncio.create_task(keepalive_loop()))
+    log.info("Ciclo interno avviato: controllo ogni %s s, keep-alive ogni %s s", CHECK_INTERVAL_SEC, KEEPALIVE_INTERVAL_SEC)
+
+
+@app.on_event("shutdown")
+async def _stop_background_tasks():
+    for t in _bg_tasks:
+        t.cancel()
+
+
 @app.delete("/api/me")
 def delete_me(authorization: Optional[str] = Header(None)):
     ensure_schema()
@@ -521,7 +585,7 @@ async def cq_services(client, site_id):
 
 def frequency_due(u, now_rome):
     last = u["last_checked_at"]
-    freq = u["frequency"] or "10"
+    freq = u["frequency"] or "1"
     if freq == "morning":
         if not (6 <= now_rome.hour < 13):
             return False
@@ -533,19 +597,27 @@ def frequency_due(u, now_rome):
     try:
         minutes = int(freq)
     except ValueError:
-        minutes = 10
+        minutes = 1
     if last is None:
         return True
+    if minutes <= 1:
+        # ogni minuto: piccola tolleranza per la durata del giro
+        return (now_utc() - last) >= timedelta(seconds=50)
     # tolleranza di 1 minuto per i ritardi del cron
     return (now_utc() - last) >= timedelta(minutes=minutes) - timedelta(minutes=1)
 
 
-@app.post("/cron")
-async def cron(x_cron_secret: Optional[str] = Header(None)):
-    secret = env("CRON_SECRET")
-    if not secret or not x_cron_secret or not hmac.compare_digest(secret, x_cron_secret):
-        raise HTTPException(status_code=401, detail="Non autorizzato")
-    ensure_schema()
+_check_lock = asyncio.Lock()
+
+
+async def run_check():
+    """Un giro di controllo per tutti gli utenti attivi (usato da /cron e dal ciclo interno)."""
+    async with _check_lock:
+        return await _run_check_locked()
+
+
+async def _run_check_locked():
+    await asyncio.to_thread(ensure_schema)
     with db() as conn:
         users = conn.execute(
             "SELECT * FROM codaq.users WHERE active=TRUE AND paused=FALSE AND site_id IS NOT NULL AND service IS NOT NULL"
