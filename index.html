@@ -947,8 +947,10 @@
       }
 
       if (permission !== 'granted') {
+        // Gli SMS personali non richiedono il permesso per le notifiche del browser.
+        saveAndActivate(settings);
         statusDiv.style.display = 'block';
-        statusDiv.innerHTML = 'Devi autorizzare le notifiche per attivare il monitoraggio.';
+        statusDiv.innerHTML = '<strong>Monitoraggio attivato!</strong><br>Le notifiche del browser non sono autorizzate. Per ricevere gli SMS inserisci e verifica il tuo numero in «I miei avvisi».';
         return;
       }
 
@@ -1186,7 +1188,7 @@
 
 
     // ---- I miei avvisi (multi-utente: SMS personali tramite il server) ----
-    const MU_API = '__CODAQ_API_URL__';
+    const MU_API = 'https://codaq-monitor.onrender.com';
     const MU_AUTH_KEY = 'codaqUserAuth';
     let muUser = null;
     let muPendingPhone = null;

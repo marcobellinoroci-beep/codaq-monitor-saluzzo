@@ -1,36 +1,28 @@
 # codaq-monitor-saluzzo
 Monitor disponibilità prenotazioni CodaQ per Ospedale Civile di Saluzzo - Prelievi
 
-## Avvisi anche ad app chiusa (SMS Skebby + Web Push facoltativo)
+## Avvisi personali via SMS (multi-utente)
 
-GitHub Actions controlla CodaQ ogni 10 minuti (workflow **Avvisi SMS e push disponibilità CodaQ**) e avvisa quando per **PRELIEVI** all'**Ospedale Civile di Saluzzo** ci sono posti liberi, anche se l'app è chiusa. L'avviso parte solo quando la disponibilità compare o cambia (numero di posti o primo slot); con 0 posti non parte nulla.
+Ogni persona che usa l'app <https://marcobellinoroci-beep.github.io/codaq-monitor-saluzzo/> ha i propri avvisi personali: sceglie sede, servizio e frequenza, inserisce il proprio numero di cellulare nella sezione **«I miei avvisi»** e lo verifica con un codice ricevuto via SMS. Riceve SMS solo per il proprio monitoraggio, anche ad app chiusa.
 
-Il canale principale è l'**SMS tramite Skebby**. Le **notifiche push** restano disponibili come canale facoltativo. Ogni canale funziona solo se i suoi secrets sono impostati.
+Il server è il servizio Render **codaq-monitor** (cartella `server/`, FastAPI). I dati sono nel database PostgreSQL `ricarica-db`, nello schema separato `codaq`.
 
-### SMS con Skebby
-1. Crea un account su <https://www.skebby.it> e conferma l'email. Username = email di registrazione.
-2. Acquista credito SMS dal pannello Skebby.
-3. Nel repository GitHub: **Settings → Secrets and variables → Actions → New repository secret**. Aggiungi:
-   - `SKEBBY_USERNAME`: l'email dell'account Skebby.
-   - `SKEBBY_PASSWORD`: la password dell'account Skebby.
-   - `SMS_TO`: il numero che riceve gli SMS, in formato internazionale, es. `+393331234567`. Per più numeri separali con la virgola: `+39333...,+39347...`.
-4. Tipo di SMS: il workflow usa `TI` (Classic), che non richiede un alias mittente registrato. `GP` (Classic+) permette un alias mittente solo se registrato e approvato da Skebby/AGCOM; in quel caso imposta `SKEBBY_MESSAGE_TYPE: 'GP'` e `SKEBBY_SENDER` nel file `.github/workflows/push-alerts.yml`.
+### Come attivare gli SMS nell'app
+1. Scegli categoria, posto, servizio e frequenza, poi premi **Attiva monitoraggio**.
+2. In **I miei avvisi** scrivi il tuo cellulare e premi **Invia codice**.
+3. Scrivi il codice di 6 cifre ricevuto via SMS e premi **Verifica**.
+4. Con **Sospendi** fermi gli avvisi, con **Elimina i miei dati** cancelli numero e impostazioni dal server.
 
-### Notifiche push (facoltative)
-Il pulsante **«Attiva notifiche anche ad app chiusa»** nella pagina resta disponibile, ma non serve se usi gli SMS.
-1. iPhone/iPad: in Safari apri l'app, **Condividi → Aggiungi alla schermata Home**, poi aprila dall'icona (iOS 16.4+). Premi il pulsante, consenti le notifiche e premi **Copia**.
-2. Aggiungi il secret `PUSH_SUBSCRIPTION` con il codice copiato (più telefoni: array JSON `[codice1, codice2]`).
-3. Il secret `VAPID_PRIVATE_KEY` deve contenere la chiave privata VAPID.
+Il numero viene usato solo per il codice di verifica e per gli SMS di avviso.
 
-### Permessi
-Se il salvataggio dello stato fallisce: **Settings → Actions → General → Workflow permissions → Read and write permissions**.
+### Controllo automatico
+Il workflow **Controllo avvisi personali CodaQ** chiama ogni 10 minuti `POST /cron` sul server (secrets `CODAQ_API_URL` e `CRON_SECRET`). Il server controlla CodaQ una volta per sede e invia gli SMS (Skebby, tipo TI) solo quando la disponibilità compare o cambia, rispettando la frequenza scelta da ogni persona. Le notifiche push sono facoltative.
 
-### Prova
-**Actions → Avvisi SMS e push disponibilità CodaQ → Run workflow**. Nel log vedi i posti liberi e se è stato inviato un SMS o una push. Un avviso arriva solo se in quel momento ci sono posti liberi; se ci sono, la prova invia un SMS vero (consuma credito).
+Variabili del server: `DATABASE_URL`, `SKEBBY_USERNAME`, `SKEBBY_PASSWORD`, `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY`, `CRON_SECRET`, `ALLOWED_ORIGIN`.
 
 Note:
+- Ogni SMS, compresi i codici di verifica, usa il credito Skebby. Limiti: 3 codici al giorno per numero, 5 per utente, 1 al minuto.
 - Il controllo automatico parte solo dopo che il workflow è su `main`.
-- GitHub può ritardare i controlli programmati di qualche minuto.
-- GitHub disattiva i workflow programmati dopo 60 giorni senza attività nel repository: in quel caso riattivalo da **Actions**.
-- Se nessun canale riesce a inviare, il controllo riprova dopo 10 minuti.
-- L'ultimo stato è salvato nel branch `monitor-state` (file `push-state.json`), così non arrivano avvisi doppi.
+- GitHub può ritardare i controlli programmati; il servizio gratuito Render può impiegare fino a un minuto per riattivarsi.
+- GitHub disattiva i workflow programmati dopo 60 giorni senza attività nel repository.
+- Il vecchio workflow a destinatario singolo (**Avvisi SMS e push disponibilità CodaQ**) non è più programmato: resta solo l'avvio manuale.
