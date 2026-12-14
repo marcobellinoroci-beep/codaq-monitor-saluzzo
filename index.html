@@ -390,6 +390,10 @@
     }
 
     function saveAndActivate(settings) {
+      const st = readCheckStateSafe();
+      st.lastNotifiedSignature = '';
+      st.lastScheduledDay = '';
+      try { localStorage.setItem(CHECK_STATE_KEY, JSON.stringify(st)); } catch (err) {}
       localStorage.setItem('codaqSettings', JSON.stringify(settings));
       monitorStatus.textContent = 'Attivo';
       monitorStatus.classList.add('active');
@@ -599,6 +603,11 @@
     function currentSiteId() {
       const opt = placeSelect.options[placeSelect.selectedIndex];
       return opt && opt.dataset.siteId ? parseInt(opt.dataset.siteId, 10) : null;
+    }
+
+    function currentServiceId() {
+      const opt = serviceSelect.options[serviceSelect.selectedIndex];
+      return opt && opt.dataset.serviceId ? parseInt(opt.dataset.serviceId, 10) : null;
     }
 
     async function fillServices(siteId, wantedService) {
@@ -813,6 +822,7 @@
       };
       if (selectedCategoryId) settings.categoryId = selectedCategoryId;
       if (currentSiteId()) settings.siteId = currentSiteId();
+      if (currentServiceId()) settings.serviceId = currentServiceId();
       const iosHomeHint = 'Su iPhone le notifiche funzionano solo se aggiungi il sito alla schermata Home: tocca Condividi, poi «Aggiungi alla schermata Home», e apri CodaQ Monitor dall\'icona.';
 
       // iPhone/iPad aperto da Safari: le notifiche web non sono disponibili fuori dalla schermata Home.
@@ -865,25 +875,144 @@
 
     function checkIntervalMs() {
       const v = frequencySelect.value;
-      if (v === 'morning' || v === 'day') return 60000;
+      // "Solo mattina" e "Una volta al giorno": si controlla ogni 10 minuti,
+      // ma solo nella fascia/una volta al giorno (vedi shouldRunScheduledCheck).
+      if (v === 'morning' || v === 'day') return 10 * 60000;
       const minutes = parseInt(v, 10);
-      return (minutes > 0 ? minutes : 1) * 60000;
+      return (minutes > 0 ? minutes : 10) * 60000;
+    }
+
+    // ---- Controllo reale delle disponibilità su CodaQ ----
+    // service/list (site) restituisce per ogni servizio: slots (numero di posti liberi)
+    // e firstBook (primo slot disponibile). slots > 0 = c'è un posto prenotabile.
+    const CHECK_STATE_KEY = 'codaqCheckState';
+    let checkInProgress = false;
+
+    function readCheckStateSafe() {
+      try { return JSON.parse(localStorage.getItem('codaqCheckState') || '{}') || {}; } catch (err) { return {}; }
+    }
+    function readCheckState() {
+      try { return JSON.parse(localStorage.getItem(CHECK_STATE_KEY) || '{}') || {}; } catch (err) { return {}; }
+    }
+    function writeCheckState(st) {
+      try { localStorage.setItem(CHECK_STATE_KEY, JSON.stringify(st)); } catch (err) {}
+    }
+    function readSavedSettings() {
+      try { return JSON.parse(localStorage.getItem('codaqSettings') || '{}') || {}; } catch (err) { return {}; }
+    }
+    function monitoringIsActive() {
+      return !!readSavedSettings().active && monitorStatus.textContent === 'Attivo';
+    }
+
+    function localDateKey(d) {
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+
+    function shouldRunScheduledCheck() {
+      const v = frequencySelect.value;
+      const now = new Date();
+      const st = readCheckState();
+      if (v === 'morning' && (now.getHours() < 6 || now.getHours() >= 13)) return false;
+      if (v === 'day' && st.lastScheduledDay === localDateKey(now)) return false;
+      return true;
+    }
+
+    function formatCodaqDate(value) {
+      const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+      return m ? m[3] + '/' + m[2] + '/' + m[1] + ' ' + m[4] + ':' + m[5] : String(value || '');
+    }
+
+    function showCheckInfo(text) {
+      let el = document.getElementById('lastCheck');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'lastCheck';
+        el.style.marginTop = '0.6rem';
+        statusDiv.parentNode.insertBefore(el, statusDiv.nextSibling);
+      }
+      el.textContent = text;
+    }
+
+    async function resolveMonitoredService(saved) {
+      let siteId = saved.siteId || currentSiteId();
+      if (!siteId && saved.place && LEGACY_PLACE_SITE[saved.place]) siteId = LEGACY_PLACE_SITE[saved.place];
+      if (!siteId) siteId = DEFAULT_SITE_ID;
+      const services = await cqPut('service/list', { site: siteId });
+      const wantedId = saved.serviceId || currentServiceId();
+      let svc = wantedId ? services.find((x) => x.id === wantedId) : null;
+      if (!svc && saved.service) {
+        const w = String(saved.service).toLowerCase();
+        svc = services.find((x) => String(x.name).toLowerCase() === w);
+      }
+      return svc || null;
+    }
+
+    async function checkAvailability(manual) {
+      if (checkInProgress || !monitoringIsActive()) return;
+      if (!manual && !shouldRunScheduledCheck()) return;
+      checkInProgress = true;
+      const saved = readSavedSettings();
+      const st = readCheckState();
+      const now = new Date();
+      const timeLabel = now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+      try {
+        const svc = await resolveMonitoredService(saved);
+        if (!svc) {
+          showCheckInfo('Ultimo controllo ' + timeLabel + ': servizio non trovato su CodaQ per la sede scelta.');
+          return;
+        }
+        const slots = Number(svc.slots || 0);
+        const available = slots > 0;
+        const signature = available ? slots + '|' + (svc.firstBook || '') : '';
+        st.lastCheck = now.toISOString();
+        if (!manual && (frequencySelect.value === 'day')) st.lastScheduledDay = localDateKey(now);
+
+        if (available) {
+          const when = svc.firstBook ? ', primo slot ' + formatCodaqDate(svc.firstBook) : '';
+          showCheckInfo('Ultimo controllo ' + timeLabel + ': ' + slots + ' post' + (slots === 1 ? 'o disponibile' : 'i disponibili') + when + '.');
+          // Notifica solo quando compare disponibilità o cambiano posti/primo slot,
+          // per non ripetere lo stesso avviso a ogni controllo.
+          if (st.lastNotifiedSignature !== signature) {
+            if (notificationsSupported() && Notification.permission === 'granted') {
+              await showAppNotification('CodaQ Monitor: posto disponibile!', {
+                body: (saved.service || svc.name) + ' — ' + (saved.place || '') + ': ' + slots + ' post' + (slots === 1 ? 'o' : 'i') + ' disponibil' + (slots === 1 ? 'e' : 'i') + when + '. Prenota su book.codaq.it',
+                icon: './icon-192.png',
+                tag: 'codaq-disponibilita',
+                renotify: true
+              });
+              st.lastNotifiedSignature = signature;
+            }
+          }
+        } else {
+          showCheckInfo('Ultimo controllo ' + timeLabel + ': nessun posto disponibile per ' + (saved.service || svc.name) + '.');
+          st.lastNotifiedSignature = '';
+        }
+        writeCheckState(st);
+      } catch (err) {
+        console.log('Controllo disponibilità non riuscito', err);
+        showCheckInfo('Ultimo controllo ' + timeLabel + ': CodaQ non raggiungibile, riprovo al prossimo controllo.');
+      } finally {
+        checkInProgress = false;
+      }
     }
 
     function startLocalChecks() {
       if (checkInterval) clearInterval(checkInterval);
-      checkInterval = setInterval(() => {
-        if (notificationsSupported() && Notification.permission === 'granted' && monitorStatus.textContent === 'Attivo') {
-          console.log('Controllo periodico attivo');
-        }
-      }, checkIntervalMs());
+      checkAvailability(true);
+      checkInterval = setInterval(() => { checkAvailability(false); }, checkIntervalMs());
     }
+
+    // Su telefono i timer si fermano quando l'app va in background:
+    // ricontrolla appena la pagina torna visibile.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && monitoringIsActive()) checkAvailability(false);
+    });
 
     placeSelect.addEventListener('change', async () => {
       if (catalog) await fillServices(currentSiteId(), null);
       updateCurrentDisplay();
     });
-    serviceSelect.addEventListener('change', updateCurrentDisplay);
+    serviceSelect.addEventListener('change', () => { updateCurrentDisplay(); });
     frequencySelect.addEventListener('change', () => {
       updateCurrentDisplay();
       if (checkInterval) startLocalChecks();
