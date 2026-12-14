@@ -294,7 +294,7 @@ def send_push(subscription, payload):
         return True
     except Exception as err:
         code = getattr(getattr(err, "response", None), "status_code", None)
-        log.warning("Invio push non riuscito%s", (" (HTTP %s)" % code) if code else "")
+        log.warning("Invio push non riuscito%s (%s)", (" (HTTP %s)" % code) if code else "", type(err).__name__)
         return "gone" if code in (404, 410) else False
 
 
@@ -472,6 +472,33 @@ def resume(authorization: Optional[str] = Header(None)):
     return _set_paused(authorization, False)
 
 
+@app.post("/api/push/test")
+async def push_test(authorization: Optional[str] = Header(None)):
+    """Invia una notifica push di prova al dispositivo dell'utente autenticato."""
+    ensure_schema()
+    with db() as conn:
+        u = get_user(conn, authorization)
+        if not bump_rate(conn, "pushtest:" + u["id"], 5, 600):
+            raise HTTPException(status_code=429, detail="Troppe notifiche di prova, riprova tra qualche minuto")
+        sub = u["push_subscription"]
+    if not sub:
+        raise HTTPException(status_code=400, detail="Notifiche non attive su questo dispositivo: premi «Attiva notifiche»")
+    if not env("VAPID_PRIVATE_KEY"):
+        raise HTTPException(status_code=503, detail="Notifiche push non configurate sul server")
+    res = await asyncio.to_thread(send_push, sub, {
+        "title": "CodaQ Monitor: notifica di prova",
+        "body": "Le notifiche funzionano anche ad app chiusa. Quando si libera un posto per " + (u["service"] or "il servizio scelto") + " riceverai un avviso così.",
+        "url": PAGES_URL, "tag": "codaq-prova"})
+    if res is True:
+        log.info("Push di prova inviata all'utente %s", u["id"])
+        return {"ok": True}
+    if res == "gone":
+        with db() as conn:
+            conn.execute("UPDATE codaq.users SET push_subscription=NULL WHERE id=%s", (u["id"],))
+        raise HTTPException(status_code=410, detail="Iscrizione alle notifiche scaduta: premi «Attiva notifiche» di nuovo")
+    raise HTTPException(status_code=502, detail="Invio della notifica di prova non riuscito")
+
+
 @app.delete("/api/me")
 def delete_me(authorization: Optional[str] = Header(None)):
     ensure_schema()
@@ -558,12 +585,8 @@ async def cron(x_cron_secret: Optional[str] = Header(None)):
                         conn.execute("UPDATE codaq.users SET last_checked_at=now(), last_signature=%s WHERE id=%s",
                                      (signature if slots > 0 else "", u["id"]))
                     continue
-                sms_ok = False
+                sms_ok = False  # SMS disattivati: gli avvisi usano solo le notifiche push.
                 push_ok = False
-                if u["phone_verified"] and u["phone"]:
-                    sms_ok = await skebby_send([u["phone"]], build_alert_sms(svc.get("name") or u["service"], u["site_name"] or "", slots, first_book))
-                    if sms_ok:
-                        summary["sms_sent"] += 1
                 if u["push_subscription"]:
                     posti = "1 posto disponibile" if slots == 1 else "%d posti disponibili" % slots
                     body = "%s — %s: %s" % (str(svc.get("name") or u["service"]).upper(), u["site_name"] or "", posti)

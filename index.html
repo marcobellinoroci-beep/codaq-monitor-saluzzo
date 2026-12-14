@@ -339,21 +339,14 @@
 
     <div class="card mu-box" id="myAlertsBox">
       <h3>I miei avvisi</h3>
-      <p>Ricevi un SMS quando si libera un posto per <strong>la sede e il servizio scelti qui sopra</strong>, anche ad app chiusa. Ogni persona ha i propri avvisi personali.</p>
+      <p>Ricevi una <strong>notifica sul telefono</strong> quando si libera un posto per <strong>la sede e il servizio scelti qui sopra</strong>, anche ad app chiusa. Il server controlla la disponibilità ogni 10 minuti.</p>
 
-      <label for="muPhone">Il tuo numero di cellulare</label>
-      <div class="mu-row">
-        <input type="tel" id="muPhone" inputmode="tel" autocomplete="tel" placeholder="es. 333 1234567">
-        <button type="button" id="muSendCode" onclick="muSendCode()">Invia codice</button>
+      <div class="mu-actions" id="pushControls">
+        <button type="button" id="pushOnBtn" onclick="pushTurnOn()">Attiva notifiche</button>
+        <button type="button" class="btn-secondary" id="pushTestBtn" onclick="pushSendTest()" style="display:none;">Invia notifica di prova</button>
+        <button type="button" class="btn-danger" id="pushOffBtn" onclick="pushTurnOff()" style="display:none;">Disattiva notifiche</button>
       </div>
-
-      <div id="muCodeRow" style="display:none;">
-        <label for="muCode">Codice ricevuto via SMS (6 cifre)</label>
-        <div class="mu-row">
-          <input type="text" id="muCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456">
-          <button type="button" id="muVerify" onclick="muVerify()">Verifica</button>
-        </div>
-      </div>
+      <p class="push-steps">Per provare con l'app chiusa: premi «Invia notifica di prova», poi chiudi subito l'app. La notifica arriva dopo qualche secondo.</p>
 
       <div id="muMsg" class="mu-msg" style="display:none;" role="status"></div>
 
@@ -364,29 +357,7 @@
         <button type="button" class="btn-danger" id="muDeleteBtn" onclick="muDelete()">Elimina i miei dati</button>
       </div>
 
-      <p class="mu-privacy">Privacy: il numero viene usato solo per inviarti il codice di verifica e gli SMS di avviso per il monitoraggio che hai scelto. Non viene condiviso con altri. Con «Elimina i miei dati» cancelli numero e impostazioni dal server.</p>
-    </div>
-
-    <div class="card push-box" id="pushBox">
-      <h3>Notifiche anche ad app chiusa</h3>
-      <p>Il controllo viene fatto ogni 10 minuti da GitHub, anche quando l'app è chiusa. Per ricevere queste notifiche attiva qui sotto e segui i passaggi.</p>
-      <button type="button" id="pushBtn" onclick="enableBackgroundPush()">Attiva notifiche anche ad app chiusa</button>
-      <div id="pushStatus" class="status" style="display:none;"></div>
-      <div id="pushResult" style="display:none;">
-        <label for="pushJson">Codice da copiare</label>
-        <textarea id="pushJson" readonly spellcheck="false"></textarea>
-        <button type="button" class="btn-secondary" onclick="copyPushSubscription()">Copia</button>
-        <div class="push-steps">
-          <p><strong>Come fare:</strong></p>
-          <ol>
-            <li>Premi <strong>Copia</strong>.</li>
-            <li>Su GitHub apri il repository <strong>codaq-monitor-saluzzo</strong> → <strong>Settings</strong> → <strong>Secrets and variables</strong> → <strong>Actions</strong>.</li>
-            <li>Se <code>PUSH_SUBSCRIPTION</code> non esiste: <strong>New repository secret</strong>, nome <code>PUSH_SUBSCRIPTION</code>, incolla il codice e salva.</li>
-            <li>Se esiste già (altro telefono): aprilo, e salva un elenco con tutti i codici tra parentesi quadre, separati da virgola: <code>[codice1, codice2]</code>.</li>
-          </ol>
-          <p>Su iPhone e iPad funziona solo se l'app è stata aggiunta alla schermata Home e la apri da quell'icona (iOS 16.4 o successivo).</p>
-        </div>
-      </div>
+      <p class="mu-privacy">Privacy: sul server vengono salvate solo le impostazioni del monitoraggio e l'iscrizione alle notifiche di questo dispositivo. Con «Elimina i miei dati» le cancelli dal server. Su iPhone e iPad le notifiche funzionano solo se l'app è stata aggiunta alla schermata Home e la apri da quell'icona (iOS 16.4 o successivo).</p>
     </div>
 
     <div class="card">
@@ -947,10 +918,9 @@
       }
 
       if (permission !== 'granted') {
-        // Gli SMS personali non richiedono il permesso per le notifiche del browser.
         saveAndActivate(settings);
         statusDiv.style.display = 'block';
-        statusDiv.innerHTML = '<strong>Monitoraggio attivato!</strong><br>Le notifiche del browser non sono autorizzate. Per ricevere gli SMS inserisci e verifica il tuo numero in «I miei avvisi».';
+        statusDiv.innerHTML = '<strong>Monitoraggio attivato!</strong><br>Le notifiche del browser non sono autorizzate. Puoi attivarle da «I miei avvisi» con «Attiva notifiche».';
         return;
       }
 
@@ -1101,97 +1071,11 @@
     });
 
 
-    // ---- Notifiche push anche ad app chiusa (Web Push) ----
-    const VAPID_PUBLIC_KEY = 'BBnya8unwq5qVGCRMyxcY4mh9RMu_k-rSDtxug_lGAIrDOUFuqjLKmpugyDU-BJRILhS7VNPTuKTT7HON68HdrQ';
-
-    function urlBase64ToUint8Array(base64String) {
-      const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
-      const raw = atob(base64);
-      const out = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-      return out;
-    }
-
-    function setPushStatus(html, isError) {
-      const el = document.getElementById('pushStatus');
-      el.style.display = 'block';
-      el.style.background = isError ? '#f8d7da' : '';
-      el.style.color = isError ? '#721c24' : '';
-      el.innerHTML = html;
-    }
-
-    function sameKey(sub, keyBytes) {
-      try {
-        const k = sub.options && sub.options.applicationServerKey;
-        if (!k) return true;
-        const a = new Uint8Array(k);
-        if (a.length !== keyBytes.length) return false;
-        for (let i = 0; i < a.length; i++) if (a[i] !== keyBytes[i]) return false;
-        return true;
-      } catch (err) { return true; }
-    }
-
-    async function enableBackgroundPush() {
-      const iosHint = 'Su iPhone e iPad le notifiche funzionano solo se aggiungi il sito alla schermata Home: tocca Condividi, poi «Aggiungi alla schermata Home», e apri CodaQ Monitor dall\'icona.';
-      if (isIOSDevice() && !isStandaloneMode()) {
-        setPushStatus('<strong>Aggiungi prima l\'app alla schermata Home</strong><br>' + iosHint, true);
-        return;
-      }
-      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !notificationsSupported()) {
-        setPushStatus('<strong>Notifiche push non supportate</strong><br>' + (isIOSDevice() ? iosHint : 'Questo browser non supporta le notifiche push.'), true);
-        return;
-      }
-      let permission = Notification.permission;
-      if (permission !== 'granted') permission = await Notification.requestPermission();
-      if (permission !== 'granted') {
-        setPushStatus('Devi autorizzare le notifiche per attivarle anche ad app chiusa.', true);
-        return;
-      }
-      setPushStatus('Attivazione in corso…');
-      try {
-        let reg = swRegistration || await navigator.serviceWorker.getRegistration();
-        if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612141220');
-        await Promise.race([navigator.serviceWorker.ready, new Promise((res) => setTimeout(res, 5000))]);
-        reg = (await navigator.serviceWorker.getRegistration()) || reg;
-        const keyBytes = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
-        let sub = await reg.pushManager.getSubscription();
-        if (sub && !sameKey(sub, keyBytes)) {
-          await sub.unsubscribe();
-          sub = null;
-        }
-        if (!sub) {
-          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
-        }
-        const json = JSON.stringify(sub.toJSON());
-        document.getElementById('pushJson').value = json;
-        document.getElementById('pushResult').style.display = 'block';
-        muSavePush(json);
-        setPushStatus('<strong>Notifiche ad app chiusa pronte.</strong><br>Copia il codice qui sotto e incollalo nel secret <code>PUSH_SUBSCRIPTION</code> su GitHub.');
-      } catch (err) {
-        console.log('Iscrizione push non riuscita', err);
-        setPushStatus('<strong>Attivazione non riuscita.</strong><br>' + (isIOSDevice() ? iosHint : 'Riprova tra poco o usa un altro browser.'), true);
-      }
-    }
-
-    async function copyPushSubscription() {
-      const ta = document.getElementById('pushJson');
-      let ok = false;
-      try {
-        await navigator.clipboard.writeText(ta.value);
-        ok = true;
-      } catch (err) {
-        try { ta.focus(); ta.select(); ok = document.execCommand('copy'); } catch (err2) { ok = false; }
-      }
-      setPushStatus(ok ? 'Codice copiato.' : 'Copia non riuscita: tieni premuto sul codice e scegli Copia.', !ok);
-    }
-
-
-    // ---- I miei avvisi (multi-utente: SMS personali tramite il server) ----
+    // ---- I miei avvisi (multi-utente: notifiche push tramite il server) ----
     const MU_API = 'https://codaq-monitor.onrender.com';
     const MU_AUTH_KEY = 'codaqUserAuth';
     let muUser = null;
-    let muPendingPhone = null;
+    let muBrowserPush = false; // questo dispositivo ha un'iscrizione push nel browser
 
     function muMsg(text, kind) {
       const el = document.getElementById('muMsg');
@@ -1250,25 +1134,38 @@
       } catch (err) { return iso; }
     }
 
+    function pushDisabledHere() {
+      try { return localStorage.getItem('codaqPushOff') === '1'; } catch (err) { return false; }
+    }
+
+    function pushIsOn(u) {
+      return !!(u && u.push_enabled && muBrowserPush && !pushDisabledHere());
+    }
+
     function muRender(u) {
       muUser = u;
       const box = document.getElementById('muStatus');
-      if (!u) { box.textContent = 'Avvisi personali non disponibili al momento.'; return; }
+      const onBtn = document.getElementById('pushOnBtn');
+      const offBtn = document.getElementById('pushOffBtn');
+      const testBtn = document.getElementById('pushTestBtn');
+      if (!u) {
+        box.textContent = 'Avvisi personali non disponibili al momento.';
+        return;
+      }
       const saved = readSavedSettings();
       let stato;
       if (!saved.active) stato = 'monitoraggio non ancora attivato (premi «Attiva monitoraggio»)';
       else if (!u.active) stato = 'non attivo';
       else if (u.paused) stato = 'sospeso';
       else stato = 'attivo';
-      const numero = u.phone_verified && u.phone_masked ? u.phone_masked + ' (verificato)' : 'nessun numero verificato';
+      const on = pushIsOn(u);
       box.innerHTML = '';
       const lines = [
-        ['Numero SMS', numero],
+        ['Notifiche', on ? 'Notifiche attive' : 'Notifiche disattivate'],
         ['Monitoraggio', (u.site_name && u.service) ? (u.site_name + ' • ' + u.service + ' • ' + muFreqLabel()) : '-'],
         ['Stato', stato],
-        ['Ultimo controllo', muFormatTime(u.last_checked_at)],
-        ['Ultimo avviso', muFormatTime(u.last_notified_at) + (u.last_channel ? ' (' + (u.last_channel.indexOf('sms') >= 0 ? 'SMS' : '') + (u.last_channel === 'sms+push' ? ' + ' : '') + (u.last_channel.indexOf('push') >= 0 ? 'push' : '') + ')' : '')],
-        ['Notifiche push sul server', u.push_enabled ? 'attive' : 'non attive']
+        ['Ultimo controllo del server', muFormatTime(u.last_checked_at)],
+        ['Ultimo avviso', muFormatTime(u.last_notified_at)]
       ];
       for (const [k, v] of lines) {
         const d = document.createElement('div');
@@ -1277,12 +1174,16 @@
         d.append(b, document.createTextNode(v));
         box.appendChild(d);
       }
+      onBtn.style.display = on ? 'none' : '';
+      offBtn.style.display = on ? '' : 'none';
+      testBtn.style.display = on ? '' : 'none';
       document.getElementById('muPauseBtn').textContent = u.paused ? 'Riprendi' : 'Sospendi';
     }
 
     async function muRefresh() {
       try {
         await muEnsureUser();
+        await pushSyncExisting();
         muRender(await muFetch('/api/me'));
       } catch (err) {
         muRender(null);
@@ -1309,39 +1210,126 @@
       }
     }
 
-    async function muSendCode() {
-      const phone = document.getElementById('muPhone').value.trim();
-      if (!phone) { muMsg('Inserisci il tuo numero di cellulare.', 'err'); return; }
-      const btn = document.getElementById('muSendCode');
-      btn.disabled = true;
-      muMsg('Invio del codice in corso… (può richiedere fino a un minuto)');
+    // ---- Notifiche push (anche ad app chiusa) ----
+    const VAPID_PUBLIC_KEY = 'BBnya8unwq5qVGCRMyxcY4mh9RMu_k-rSDtxug_lGAIrDOUFuqjLKmpugyDU-BJRILhS7VNPTuKTT7HON68HdrQ';
+    const IOS_HOME_HINT = 'Su iPhone e iPad le notifiche funzionano solo se aggiungi il sito alla schermata Home: tocca Condividi, poi «Aggiungi alla schermata Home», e apri CodaQ Monitor dall\'icona.';
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const raw = atob(base64);
+      const out = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+      return out;
+    }
+
+    function sameKey(sub, keyBytes) {
       try {
+        const k = sub.options && sub.options.applicationServerKey;
+        if (!k) return true;
+        const a = new Uint8Array(k);
+        if (a.length !== keyBytes.length) return false;
+        for (let i = 0; i < a.length; i++) if (a[i] !== keyBytes[i]) return false;
+        return true;
+      } catch (err) { return true; }
+    }
+
+    async function pushRegistration() {
+      let reg = swRegistration || await navigator.serviceWorker.getRegistration();
+      if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612141220');
+      await Promise.race([navigator.serviceWorker.ready, new Promise((res) => setTimeout(res, 5000))]);
+      return (await navigator.serviceWorker.getRegistration()) || reg;
+    }
+
+    // All'apertura: se il browser ha già un'iscrizione e l'utente non l'ha disattivata, la salva sul server.
+    async function pushSyncExisting() {
+      muBrowserPush = false;
+      try {
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+        const reg = await navigator.serviceWorker.getRegistration();
+        const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+        if (!sub) return;
+        if (pushDisabledHere()) {
+          try { await sub.unsubscribe(); } catch (err) {}
+          await muFetch('/api/push', { method: 'PUT', body: JSON.stringify({ subscription: null }) });
+          return;
+        }
+        muBrowserPush = true;
+        await muFetch('/api/push', { method: 'PUT', body: JSON.stringify({ subscription: sub.toJSON() }) });
+      } catch (err) {}
+    }
+
+    async function pushTurnOn() {
+      if (isIOSDevice() && !isStandaloneMode()) { muMsg(IOS_HOME_HINT, 'err'); return; }
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !notificationsSupported()) {
+        muMsg(isIOSDevice() ? IOS_HOME_HINT : 'Questo browser non supporta le notifiche push.', 'err');
+        return;
+      }
+      let permission = Notification.permission;
+      if (permission !== 'granted') permission = await Notification.requestPermission();
+      if (permission !== 'granted') { muMsg('Devi autorizzare le notifiche per attivarle.', 'err'); return; }
+      const btn = document.getElementById('pushOnBtn');
+      btn.disabled = true;
+      muMsg('Attivazione in corso… (può richiedere fino a un minuto)');
+      try {
+        const reg = await pushRegistration();
+        const keyBytes = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+        let sub = await reg.pushManager.getSubscription();
+        if (sub && !sameKey(sub, keyBytes)) {
+          await sub.unsubscribe();
+          sub = null;
+        }
+        if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
+        try { localStorage.removeItem('codaqPushOff'); } catch (err) {}
         await muEnsureUser();
-        const r = await muFetch('/api/phone/send-code', { method: 'POST', body: JSON.stringify({ phone }) });
-        muPendingPhone = phone;
-        document.getElementById('muCodeRow').style.display = 'block';
-        muMsg('Codice inviato al numero ' + r.phone_masked + '. Inseriscilo qui sotto entro 10 minuti.', 'ok');
+        muBrowserPush = true;
+        muRender(await muFetch('/api/push', { method: 'PUT', body: JSON.stringify({ subscription: sub.toJSON() }) }));
+        muMsg('Notifiche attive. Riceverai un avviso anche ad app chiusa quando si libera un posto.', 'ok');
       } catch (err) {
-        muMsg(err.message, 'err');
+        console.log('Attivazione notifiche non riuscita', err);
+        muMsg('Attivazione non riuscita: ' + (err && err.message ? err.message : 'riprova tra poco') + '.', 'err');
       } finally {
         btn.disabled = false;
       }
     }
 
-    async function muVerify() {
-      const code = document.getElementById('muCode').value.trim();
-      const phone = muPendingPhone || document.getElementById('muPhone').value.trim();
-      if (!/^\d{6}$/.test(code)) { muMsg('Inserisci il codice di 6 cifre.', 'err'); return; }
+    async function pushTurnOff() {
+      const btn = document.getElementById('pushOffBtn');
+      btn.disabled = true;
+      muMsg('Disattivazione in corso…');
       try {
-        const u = await muFetch('/api/phone/verify', { method: 'POST', body: JSON.stringify({ phone, code }) });
-        document.getElementById('muCodeRow').style.display = 'none';
-        document.getElementById('muCode').value = '';
-        muRender(u);
-        muMsg('Numero verificato: riceverai gli SMS di avviso su questo numero.', 'ok');
-        const saved = readSavedSettings();
-        if (saved.active) await muSyncSettings(true);
+        try { localStorage.setItem('codaqPushOff', '1'); } catch (err) {}
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+          if (sub) await sub.unsubscribe();
+        } catch (err) {}
+        muBrowserPush = false;
+        await muEnsureUser();
+        muRender(await muFetch('/api/push', { method: 'PUT', body: JSON.stringify({ subscription: null }) }));
+        muMsg('Notifiche disattivate. Non riceverai più avvisi su questo dispositivo finché non premi «Attiva notifiche».', 'ok');
+      } catch (err) {
+        muRender(muUser);
+        muMsg('Notifiche disattivate su questo dispositivo, ma il server non ha risposto (' + err.message + '). Riprova tra poco.', 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function pushSendTest() {
+      const btn = document.getElementById('pushTestBtn');
+      btn.disabled = true;
+      muMsg('Invio della notifica di prova… (se il server era in standby può richiedere fino a un minuto)');
+      try {
+        await muFetch('/api/push/test', { method: 'POST' });
+        muMsg('Notifica di prova inviata. Se vuoi verificare ad app chiusa, chiudi ora l\'app: la notifica arriva tra pochi secondi.', 'ok');
       } catch (err) {
         muMsg(err.message, 'err');
+        if (err.status === 400 || err.status === 410) {
+          try { muRender(await muFetch('/api/me')); } catch (e) {}
+        }
+      } finally {
+        btn.disabled = false;
       }
     }
 
@@ -1356,7 +1344,7 @@
     }
 
     async function muDelete() {
-      if (!confirm('Vuoi eliminare i tuoi dati (numero e impostazioni) dal server?')) return;
+      if (!confirm('Vuoi eliminare i tuoi dati (impostazioni e notifiche) dal server?')) return;
       try {
         if (muReadAuth()) await muFetch('/api/me', { method: 'DELETE' });
       } catch (err) {
@@ -1368,19 +1356,9 @@
         const sub = reg && await reg.pushManager.getSubscription();
         if (sub) await sub.unsubscribe();
       } catch (err) {}
+      muBrowserPush = false;
       muRender(null);
       muMsg('I tuoi dati sono stati eliminati.', 'ok');
-    }
-
-    // Dopo l'iscrizione push, salvala anche sul server (facoltativo).
-    async function muSavePush(subscriptionJson) {
-      try {
-        await muEnsureUser();
-        muRender(await muFetch('/api/push', { method: 'PUT', body: JSON.stringify({ subscription: JSON.parse(subscriptionJson) }) }));
-        return true;
-      } catch (err) {
-        return false;
-      }
     }
 
     placeSelect.addEventListener('change', async () => {
