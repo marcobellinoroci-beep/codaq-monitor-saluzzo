@@ -1,0 +1,87 @@
+name: Notifiche push disponibilità CodaQ
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: codaq-push-alerts
+  cancel-in-progress: false
+
+env:
+  # Sede e servizio da controllare (modificabili qui)
+  CQ_SITE_ID: '1001110'
+  CQ_SITE_NAME: 'Ospedale Civile di Saluzzo'
+  CQ_SERVICE: 'PRELIEVI'
+  STATE_FILE: .monitor-state/push-state.json
+  # Chiave pubblica VAPID (non è un segreto, è la stessa usata dalla pagina)
+  VAPID_PUBLIC_KEY: 'BBnya8unwq5qVGCRMyxcY4mh9RMu_k-rSDtxug_lGAIrDOUFuqjLKmpugyDU-BJRILhS7VNPTuKTT7HON68HdrQ'
+  VAPID_SUBJECT: 'https://marcobellinoroci-beep.github.io/codaq-monitor-saluzzo/'
+  PAGES_URL: 'https://marcobellinoroci-beep.github.io/codaq-monitor-saluzzo/'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Scarica il codice
+        uses: actions/checkout@v4
+
+      - name: Prepara Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Installa web-push
+        run: npm install --no-save --no-audit --no-fund web-push@4
+
+      - name: Recupera l'ultimo stato (branch monitor-state)
+        run: |
+          mkdir -p .monitor-state
+          if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin monitor-state
+            git show FETCH_HEAD:push-state.json > .monitor-state/push-state.json 2>/dev/null || echo '{}' > .monitor-state/push-state.json
+          else
+            echo "Branch monitor-state non ancora presente: primo controllo."
+            echo '{}' > .monitor-state/push-state.json
+          fi
+          cp .monitor-state/push-state.json .monitor-state/push-state.before.json
+
+      - name: Controlla disponibilità e invia notifica push se serve
+        env:
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          PUSH_SUBSCRIPTION: ${{ secrets.PUSH_SUBSCRIPTION }}
+        run: node scripts/check_codaq_push.js
+
+      - name: Salva lo stato (branch monitor-state)
+        if: always()
+        run: |
+          if [ ! -f .monitor-state/push-state.json ]; then
+            echo "Nessuno stato da salvare."
+            exit 0
+          fi
+          # Confronta senza l'orario dell'ultimo controllo, per non creare commit inutili.
+          strip() { node -e "try{const d=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));delete d.last_check_utc;console.log(JSON.stringify(d,Object.keys(d).sort()))}catch(e){console.log('{}')}" "$1"; }
+          if [ "$(strip .monitor-state/push-state.json)" = "$(strip .monitor-state/push-state.before.json)" ]; then
+            echo "Stato invariato: nessun salvataggio."
+            exit 0
+          fi
+          cp .monitor-state/push-state.json /tmp/push-state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin monitor-state
+            git checkout -B monitor-state FETCH_HEAD
+          else
+            git checkout --orphan monitor-state
+            git rm -rfq . || true
+          fi
+          cp /tmp/push-state.json push-state.json
+          git add push-state.json
+          git commit -m "Aggiorna stato notifiche push CodaQ" >/dev/null
+          git push origin monitor-state
+          echo "Stato salvato su monitor-state."
