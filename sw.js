@@ -1,6 +1,6 @@
 // Service worker di CodaQ Monitor (necessario per le notifiche web su iPhone/iPad).
 // Versione: 202612141220
-const SW_VERSION = '202612150715';
+const SW_VERSION = '202612150730';
 const APP_URL = './';
 
 self.addEventListener('install', (event) => {

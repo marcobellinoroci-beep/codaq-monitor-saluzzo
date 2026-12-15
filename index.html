@@ -126,6 +126,25 @@
       background: #d4edda;
       color: #155724;
     }
+    .slot-list {
+      margin-top: 0.6rem;
+      padding: 0.8rem 1rem;
+      border: 1px solid #d6e4f0;
+      border-radius: 10px;
+      background: #f8fbff;
+      font-size: 0.95rem;
+    }
+    .slot-list h4 { margin: 0 0 0.5rem; font-size: 1rem; color: #004a99; }
+    .slot-day { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: baseline; padding: 0.35rem 0; border-top: 1px solid #e6eef6; }
+    .slot-day:first-of-type { border-top: none; }
+    .slot-day .slot-day-name { font-weight: 600; min-width: 6.2rem; }
+    .slot-time { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 12px; background: #e3f0ff; color: #003f80; font-variant-numeric: tabular-nums; }
+    .slot-more { color: #555; font-size: 0.9rem; }
+    .slot-list details { margin-top: 0.4rem; }
+    .slot-list summary { cursor: pointer; color: #0066cc; }
+    .slot-toggle { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.6rem; font-size: 0.9rem; }
+    .slot-toggle input { width: auto; margin: 0; }
+    .slot-book { display: inline-block; margin-top: 0.7rem; padding: 0.5rem 1rem; border-radius: 8px; background: #0066cc; color: #fff !important; text-decoration: none; font-weight: 600; }
     .settings-display {
       background: #f8f9fa;
       padding: 1rem;
@@ -320,6 +339,15 @@
         <option value="day">Una volta al giorno</option>
       </select>
 
+      <label for="dayWindow">Giorni da controllare</label>
+      <select id="dayWindow">
+        <option value="today">Solo oggi</option>
+        <option value="tomorrow">Oggi e domani</option>
+        <option value="3" selected>Entro 3 giorni</option>
+        <option value="7">Entro 7 giorni</option>
+        <option value="all">Tutti i giorni prenotabili</option>
+      </select>
+
       <button onclick="activateMonitoring()">Attiva monitoraggio</button>
       <div id="status" class="status" style="display:none;"></div>
       <div id="noticeBox" class="notice" style="display:none;" role="alert">
@@ -382,6 +410,7 @@
     const placeSelect = document.getElementById('place');
     const serviceSelect = document.getElementById('service');
     const frequencySelect = document.getElementById('frequency');
+    const dayWindowSelect = document.getElementById('dayWindow');
     const statusDiv = document.getElementById('status');
     const currentSpan = document.getElementById('currentSettings');
     const monitorStatus = document.getElementById('monitorStatus');
@@ -392,7 +421,7 @@
 
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=202612150715')
+        navigator.serviceWorker.register('./sw.js?v=202612150730')
           .then((reg) => { swRegistration = reg; })
           .catch((err) => { console.log('Service worker non registrato', err); });
       });
@@ -861,6 +890,7 @@
       if (saved.place) placeSelect.value = saved.place;
       if (saved.service) serviceSelect.value = saved.service;
       if (saved.frequency) frequencySelect.value = saved.frequency;
+      dayWindowSelect.value = (saved.dayWindow && Object.prototype.hasOwnProperty.call(DAY_WINDOWS, saved.dayWindow)) ? saved.dayWindow : DEFAULT_DAY_WINDOW;
       if (saved.active) {
         monitorStatus.textContent = 'Attivo';
         monitorStatus.classList.add('active');
@@ -872,7 +902,8 @@
     function updateCurrentDisplay() {
       currentSpan.innerHTML = 
         placeSelect.value + ' • ' + serviceSelect.value + '<br>' +
-        frequencySelect.options[frequencySelect.selectedIndex].text;
+        frequencySelect.options[frequencySelect.selectedIndex].text + '<br>' +
+        'Giorni da controllare: ' + dayWindowSelect.options[dayWindowSelect.selectedIndex].text;
     }
 
     async function activateMonitoring() {
@@ -880,6 +911,7 @@
         place: placeSelect.value,
         service: serviceSelect.value,
         frequency: frequencySelect.value,
+        dayWindow: currentDayWindow(),
         active: true
       };
       if (selectedCategoryId) settings.categoryId = selectedCategoryId;
@@ -1047,21 +1079,109 @@
         }
       }
       const nowKey = now.day + ' ' + now.time;
-      let count = 0;
-      let first = '';
+      const byDay = [];
       for (const day of Array.from(days.keys()).sort()) {
         const slotsOfDay = await cqPut('slot/list', { service: svc.id, bookableday: days.get(day) });
+        const times = [];
         for (const sl of slotsOfDay || []) {
           let t = String((sl && sl.time) || '');
           if (!t) continue;
           if (t.length === 5) t += ':00';
-          const key = day + ' ' + t;
-          if (key <= nowKey) continue; // orario gia' passato
-          count++;
-          if (!first || key < first) first = key;
+          if (day + ' ' + t <= nowKey) continue; // orario gia' passato
+          times.push(t);
         }
+        if (times.length) byDay.push({ day, times: times.sort() });
       }
-      return { count, first };
+      return { byDay, today: now.day };
+    }
+
+    // Giorni da controllare: giorni in avanti oltre oggi (null = tutti).
+    const DAY_WINDOWS = { today: 0, tomorrow: 1, '3': 3, '7': 7, all: null };
+    const DEFAULT_DAY_WINDOW = '3';
+    const DAY_WINDOW_TEXT = {
+      today: 'oggi', tomorrow: 'oggi e domani', '3': 'entro 3 giorni',
+      '7': 'entro 7 giorni', all: 'nei giorni prenotabili'
+    };
+
+    function currentDayWindow() {
+      const v = dayWindowSelect ? dayWindowSelect.value : DEFAULT_DAY_WINDOW;
+      return Object.prototype.hasOwnProperty.call(DAY_WINDOWS, v) ? v : DEFAULT_DAY_WINDOW;
+    }
+
+    function addDaysKey(dayKey, n) {
+      const d = new Date(Date.UTC(+dayKey.slice(0, 4), +dayKey.slice(5, 7) - 1, +dayKey.slice(8, 10) + n));
+      return d.toISOString().slice(0, 10);
+    }
+
+    function filterWindow(byDay, windowKey, today) {
+      const ahead = DAY_WINDOWS[windowKey];
+      if (ahead === null || ahead === undefined && windowKey === 'all') return byDay.slice();
+      const last = addDaysKey(today, ahead);
+      return byDay.filter((d) => d.day <= last);
+    }
+
+    function countSlots(byDay) {
+      return byDay.reduce((n, d) => n + d.times.length, 0);
+    }
+
+    const DAY_NAMES = ['Dom', 'Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'];
+    function dayLabel(dayKey) {
+      const d = new Date(Date.UTC(+dayKey.slice(0, 4), +dayKey.slice(5, 7) - 1, +dayKey.slice(8, 10)));
+      return DAY_NAMES[d.getUTCDay()] + ' ' + dayKey.slice(8, 10) + '/' + dayKey.slice(5, 7);
+    }
+
+    function escapeHtml(t) {
+      return String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    const SLOT_TIMES_PER_DAY = 8;
+    const SLOT_DAYS_VISIBLE = 4;
+    let lastSlotData = null; // { byDay, today, windowKey, serviceName } dell'ultimo controllo
+
+    function slotDayHtml(d) {
+      const shown = d.times.slice(0, SLOT_TIMES_PER_DAY).map((t) => '<span class="slot-time">' + escapeHtml(t.slice(0, 5)) + '</span>').join(' ');
+      const extra = d.times.length > SLOT_TIMES_PER_DAY ? ' <span class="slot-more">+' + (d.times.length - SLOT_TIMES_PER_DAY) + ' altri</span>' : '';
+      return '<div class="slot-day"><span class="slot-day-name">' + dayLabel(d.day) + ':</span><span>' + shown + extra +
+        ' <span class="slot-more">(' + d.times.length + ')</span></span></div>';
+    }
+
+    function renderSlotList() {
+      let el = document.getElementById('slotList');
+      const anchor = document.getElementById('lastCheck');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'slotList';
+        el.className = 'slot-list';
+      }
+      if (anchor && anchor.nextSibling !== el) anchor.parentNode.insertBefore(el, anchor.nextSibling);
+      if (!lastSlotData) { el.style.display = 'none'; return; }
+      const showAll = !!lastSlotData.showAll;
+      const windowKey = lastSlotData.windowKey;
+      const days = showAll ? lastSlotData.byDay : filterWindow(lastSlotData.byDay, windowKey, lastSlotData.today);
+      const total = countSlots(days);
+      const scope = showAll ? DAY_WINDOW_TEXT.all : DAY_WINDOW_TEXT[windowKey];
+      let html = '<h4>Orari liberi prenotabili ' + scope + (lastSlotData.serviceName ? ' — ' + escapeHtml(lastSlotData.serviceName) : '') + '</h4>';
+      if (!days.length) {
+        html += '<div>Nessun orario libero ' + scope + '.</div>';
+      } else {
+        html += days.slice(0, SLOT_DAYS_VISIBLE).map(slotDayHtml).join('');
+        if (days.length > SLOT_DAYS_VISIBLE) {
+          const rest = days.slice(SLOT_DAYS_VISIBLE);
+          html += '<details' + (lastSlotData.expanded ? ' open' : '') + ' id="slotMoreDays"><summary>Mostra altri ' + rest.length + ' giorn' + (rest.length === 1 ? 'o' : 'i') + '</summary>' +
+            rest.map(slotDayHtml).join('') + '</details>';
+        }
+        html += '<div class="slot-more" style="margin-top:0.4rem;">Totale: ' + total + ' orar' + (total === 1 ? 'io' : 'i') + ' in ' + days.length + ' giorn' + (days.length === 1 ? 'o' : 'i') + '.</div>';
+      }
+      if (windowKey !== 'all') {
+        html += '<label class="slot-toggle"><input type="checkbox" id="slotShowAll"' + (showAll ? ' checked' : '') + '> Mostra tutti i giorni prenotabili</label>';
+      }
+      html += '<a class="slot-book" href="https://book.codaq.it" target="_blank" rel="noopener">Prenota su CodaQ</a>';
+      el.innerHTML = html;
+      el.style.display = 'block';
+      const cb = document.getElementById('slotShowAll');
+      if (cb) cb.addEventListener('change', () => { lastSlotData.showAll = cb.checked; renderSlotList(); });
+      const det = document.getElementById('slotMoreDays');
+      if (det) det.addEventListener('toggle', () => { lastSlotData.expanded = det.open; });
     }
 
     async function checkAvailability(manual) {
@@ -1076,31 +1196,44 @@
         const svc = await resolveMonitoredService(saved);
         if (!svc) {
           showCheckInfo('Ultimo controllo ' + timeLabel + ': servizio non trovato su CodaQ per la sede scelta.');
+        lastSlotData = null;
+        renderSlotList();
           return;
         }
         let slots = Number(svc.slots || 0);
         let firstBook = '';
+        const windowKey = currentDayWindow();
+        const prevShowAll = lastSlotData ? lastSlotData.showAll : false;
+        const prevExpanded = lastSlotData ? lastSlotData.expanded : false;
+        lastSlotData = null;
         if (slots > 0) {
           // `slots` di service/list non basta: conta solo gli orari che
-          // book.codaq.it propone davvero per la prenotazione online.
+          // book.codaq.it propone davvero per la prenotazione online,
+          // entro i giorni scelti in «Giorni da controllare».
           const real = await bookableOnline(svc);
-          slots = real.count;
-          firstBook = real.first;
+          const inWindow = filterWindow(real.byDay, windowKey, real.today);
+          slots = countSlots(inWindow);
+          firstBook = inWindow.length ? inWindow[0].day + ' ' + inWindow[0].times[0] : '';
+          lastSlotData = { byDay: real.byDay, today: real.today, windowKey, serviceName: saved.service || svc.name,
+            showAll: prevShowAll && windowKey !== 'all', expanded: prevExpanded };
         }
         const available = slots > 0;
-        const signature = available ? slots + '|' + firstBook : '';
+        const signature = available ? windowKey + '|' + slots + '|' + firstBook : '';
         st.lastCheck = now.toISOString();
         if (!manual && (frequencySelect.value === 'day')) st.lastScheduledDay = localDateKey(now);
 
         if (available) {
-          const when = firstBook ? ', primo slot ' + formatCodaqDate(firstBook) : '';
-          showCheckInfo('Ultimo controllo ' + timeLabel + ': ' + slots + ' post' + (slots === 1 ? 'o disponibile' : 'i disponibili') + when + '.');
+          const m = String(firstBook).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+          const when = m ? ', primo ' + m[3] + '/' + m[2] + ' ' + m[4] + ':' + m[5] : '';
+          const scope = DAY_WINDOW_TEXT[windowKey];
+          showCheckInfo('Ultimo controllo ' + timeLabel + ': ' + slots + ' post' + (slots === 1 ? 'o ' : 'i ') + scope + when + '.');
+          renderSlotList();
           // Notifica solo quando compare disponibilità o cambiano posti/primo slot,
           // per non ripetere lo stesso avviso a ogni controllo.
           if (st.lastNotifiedSignature !== signature) {
             if (notificationsSupported() && Notification.permission === 'granted') {
               await showAppNotification('CodaQ Monitor: posto disponibile!', {
-                body: (saved.service || svc.name) + ' — ' + (saved.place || '') + ': ' + slots + ' post' + (slots === 1 ? 'o' : 'i') + ' disponibil' + (slots === 1 ? 'e' : 'i') + when + '. Prenota su book.codaq.it',
+                body: (saved.service || svc.name) + ' — ' + (saved.place || '') + ': ' + slots + ' post' + (slots === 1 ? 'o ' : 'i ') + scope + when + '. Prenota su book.codaq.it',
                 icon: './icon-192.png',
                 tag: 'codaq-disponibilita',
                 renotify: true
@@ -1109,7 +1242,8 @@
             }
           }
         } else {
-          showCheckInfo('Ultimo controllo ' + timeLabel + ': nessun posto disponibile per ' + (saved.service || svc.name) + '.');
+          showCheckInfo('Ultimo controllo ' + timeLabel + ': nessun posto disponibile ' + DAY_WINDOW_TEXT[windowKey] + ' per ' + (saved.service || svc.name) + '.');
+          renderSlotList();
           st.lastNotifiedSignature = '';
         }
         writeCheckState(st);
@@ -1263,6 +1397,7 @@
           site_name: placeSelect.value || DEFAULT_PLACE_LABEL,
           service: serviceSelect.value || DEFAULT_SERVICE,
           frequency: frequencySelect.value || '1',
+          day_window: currentDayWindow(),
           active: active !== undefined ? !!active : !!saved.active
         };
         muRender(await muFetch('/api/settings', { method: 'PUT', body: JSON.stringify(body) }));
@@ -1299,7 +1434,7 @@
 
     async function pushRegistration() {
       let reg = swRegistration || await navigator.serviceWorker.getRegistration();
-      if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612150715');
+      if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612150730');
       await Promise.race([navigator.serviceWorker.ready, new Promise((res) => setTimeout(res, 5000))]);
       return (await navigator.serviceWorker.getRegistration()) || reg;
     }
@@ -1430,6 +1565,19 @@
       updateCurrentDisplay();
     });
     serviceSelect.addEventListener('change', () => { if (readSavedSettings().active) muSyncSettings(); updateCurrentDisplay(); });
+    dayWindowSelect.addEventListener('change', () => {
+      const saved = readSavedSettings();
+      saved.dayWindow = currentDayWindow();
+      try { localStorage.setItem('codaqSettings', JSON.stringify(saved)); } catch (err) {}
+      if (saved.active) muSyncSettings();
+      updateCurrentDisplay();
+      if (saved.active) {
+        const st = readCheckState();
+        st.lastNotifiedSignature = '';
+        writeCheckState(st);
+        checkAvailability(true);
+      }
+    });
     frequencySelect.addEventListener('change', () => {
       if (readSavedSettings().active) muSyncSettings();
       updateCurrentDisplay();
