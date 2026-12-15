@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS codaq.otp (
 CREATE INDEX IF NOT EXISTS otp_phone_idx ON codaq.otp(phone, created_at);
 CREATE INDEX IF NOT EXISTS otp_user_idx ON codaq.otp(user_id, created_at);
 ALTER TABLE codaq.users ALTER COLUMN frequency SET DEFAULT '1';
+ALTER TABLE codaq.users ADD COLUMN IF NOT EXISTS day_window TEXT NOT NULL DEFAULT '3';
 CREATE TABLE IF NOT EXISTS codaq.rate (
   key TEXT PRIMARY KEY,
   window_start TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -191,6 +192,7 @@ def public_user(u):
         "site_name": u["site_name"],
         "service": u["service"],
         "frequency": u["frequency"],
+        "day_window": (u.get("day_window") or DEFAULT_DAY_WINDOW),
         "active": u["active"],
         "paused": u["paused"],
         "phone_masked": mask_phone(u["phone"]) if u["phone"] else None,
@@ -307,6 +309,8 @@ class SettingsIn(BaseModel):
     service: str = Field(min_length=1, max_length=200)
     frequency: str = "1"
     active: bool = True
+    # Giorni da controllare: today | tomorrow | 3 | 7 | all. None = non cambiare.
+    day_window: Optional[str] = None
 
 
 class PhoneIn(BaseModel):
@@ -358,12 +362,14 @@ def settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
     freq = body.frequency if body.frequency in FREQUENCIES else "1"
     with db() as conn:
         u = get_user(conn, authorization)
-        changed = (u["site_id"], u["site_name"], (u["service"] or "").lower()) != (body.site_id, body.site_name, body.service.lower())
+        old_window = u.get("day_window") or DEFAULT_DAY_WINDOW
+        window = body.day_window if body.day_window in DAY_WINDOWS else old_window
+        changed = (u["site_id"], u["site_name"], (u["service"] or "").lower(), old_window) != (body.site_id, body.site_name, body.service.lower(), window)
         conn.execute(
-            "UPDATE codaq.users SET site_id=%s, site_name=%s, service=%s, frequency=%s, active=%s, "
+            "UPDATE codaq.users SET site_id=%s, site_name=%s, service=%s, frequency=%s, active=%s, day_window=%s, "
             "last_signature = CASE WHEN %s THEN '' ELSE last_signature END, last_checked_at = CASE WHEN %s THEN NULL ELSE last_checked_at END, "
             "updated_at=now() WHERE id=%s",
-            (body.site_id, body.site_name.strip(), body.service.strip(), freq, body.active, changed, changed, u["id"]),
+            (body.site_id, body.site_name.strip(), body.service.strip(), freq, body.active, window, changed, changed, u["id"]),
         )
         u = conn.execute("SELECT * FROM codaq.users WHERE id=%s", (u["id"],)).fetchone()
     return public_user(u)
@@ -583,6 +589,93 @@ async def cq_services(client, site_id):
     return data["result"]
 
 
+CQ_BASE = CQ_API.rsplit("service/list", 1)[0] if CQ_API.endswith("service/list") else "https://service.codaq.it/api/webbook/"
+# Quanti mesi in avanti guardare nel calendario di book.codaq.it (mese corrente incluso).
+CQ_MONTHS_AHEAD = 3
+
+
+async def cq_put(client, path, data):
+    r = await client.request("PUT", CQ_BASE + path, data=data, timeout=20)
+    r.raise_for_status()
+    body = r.json()
+    if not isinstance(body, dict) or body.get("code") != "OK" or not isinstance(body.get("result"), list):
+        raise ValueError("risposta CodaQ non valida")
+    return body["result"]
+
+
+def _month_start(d, add):
+    m = d.month - 1 + add
+    return d.replace(year=d.year + m // 12, month=m % 12 + 1, day=1)
+
+
+# Giorni da controllare (impostazione per utente) -> giorni in avanti oltre oggi.
+DAY_WINDOWS = {"today": 0, "tomorrow": 1, "3": 3, "7": 7, "all": None}
+DEFAULT_DAY_WINDOW = "3"
+DAY_WINDOW_TEXT = {
+    "today": "oggi",
+    "tomorrow": "oggi e domani",
+    "3": "entro 3 giorni",
+    "7": "entro 7 giorni",
+    "all": "nei giorni prenotabili",
+}
+
+
+async def cq_bookable(client, svc, now_rome):
+    """Orari davvero prenotabili online, letti dagli stessi dati usati da book.codaq.it.
+
+    service/list riporta in `slots` un conteggio che puo' comprendere slot non prenotabili
+    online (es. slot del giorno stesso riservati allo sportello/eliminacode) e in `firstBook`
+    un orario che puo' non comparire tra gli orari prenotabili. book.codaq.it invece mostra
+    i giorni con bookableday/list (service, date: giorni >= date nel mese di date) e gli
+    orari liberi di un giorno con slot/list (service, bookableday).
+    Restituisce la lista ordinata [(giorno "YYYY-MM-DD", ["HH:MM:SS", ...]), ...] dei soli
+    orari futuri.
+    """
+    service_id = svc.get("id")
+    if service_id is None:
+        raise ValueError("servizio senza id")
+    today = now_rome.date()
+    days = {}
+    for i in range(CQ_MONTHS_AHEAD + 1):
+        start = today if i == 0 else _month_start(today, i)
+        for d in await cq_put(client, "bookableday/list", {"service": str(service_id), "date": start.isoformat()}):
+            day = str(d.get("day") or "")
+            if day >= today.isoformat() and d.get("id") is not None:
+                days[day] = d["id"]
+    now_key = now_rome.strftime("%Y-%m-%d %H:%M:%S")
+    out = []
+    for day in sorted(days):
+        times = []
+        for sl in await cq_put(client, "slot/list", {"service": str(service_id), "bookableday": str(days[day])}):
+            t = str(sl.get("time") or "")
+            if not t:
+                continue
+            if len(t) == 5:
+                t += ":00"
+            if day + " " + t <= now_key:
+                continue  # orario gia' passato
+            times.append(t)
+        if times:
+            out.append((day, sorted(times)))
+    return out
+
+
+def window_last_day(window, today):
+    ahead = DAY_WINDOWS.get(window, DAY_WINDOWS[DEFAULT_DAY_WINDOW])
+    if ahead is None:
+        return None
+    return (today + timedelta(days=ahead)).isoformat()
+
+
+def filter_window(by_day, window, today):
+    """Tiene solo i giorni entro la finestra scelta. Restituisce (totale, primo orario, giorni)."""
+    last = window_last_day(window, today)
+    kept = [(d, t) for d, t in by_day if last is None or d <= last]
+    count = sum(len(t) for _, t in kept)
+    first = (kept[0][0] + " " + kept[0][1][0]) if kept else ""
+    return count, first, kept
+
+
 def frequency_due(u, now_rome):
     last = u["last_checked_at"]
     freq = u["frequency"] or "1"
@@ -638,6 +731,7 @@ async def _run_check_locked():
                 summary["errors"] += 1
                 log.warning("CodaQ non raggiungibile per la sede %s (%s)", site_id, type(err).__name__)
                 continue
+            bookable_cache = {}  # service id -> orari prenotabili (una lettura per servizio)
             for u in group:
                 wanted = (u["service"] or "").strip().lower()
                 svc = next((s for s in services if str(s.get("name", "")).strip().lower() == wanted), None)
@@ -650,7 +744,23 @@ async def _run_check_locked():
                     slots = int(svc.get("slots") or 0)
                 except (TypeError, ValueError):
                     slots = 0
-                first_book = str(svc.get("firstBook") or "") if slots > 0 else ""
+                first_book = ""
+                if slots > 0:
+                    # `slots` di service/list non basta: conta solo gli orari che
+                    # book.codaq.it propone davvero per la prenotazione online.
+                    try:
+                        sid = svc.get("id")
+                        if sid not in bookable_cache:
+                            bookable_cache[sid] = await cq_bookable(client, svc, datetime.now(ROME))
+                        window = u.get("day_window") or DEFAULT_DAY_WINDOW
+                        slots, first_book, _ = filter_window(bookable_cache[sid], window, datetime.now(ROME).date())
+                    except Exception as err:
+                        summary["errors"] += 1
+                        log.warning("Orari prenotabili CodaQ non verificabili per il servizio %s (%s)",
+                                    svc.get("id"), type(err).__name__)
+                        with db() as conn:
+                            conn.execute("UPDATE codaq.users SET last_checked_at=now() WHERE id=%s", (u["id"],))
+                        continue
                 signature = ("%d|%s" % (slots, first_book)) if slots > 0 else ""
                 if slots <= 0 or signature == (u["last_signature"] or ""):
                     with db() as conn:
@@ -660,11 +770,12 @@ async def _run_check_locked():
                 sms_ok = False  # SMS disattivati: gli avvisi usano solo le notifiche push.
                 push_ok = False
                 if u["push_subscription"]:
-                    posti = "1 posto disponibile" if slots == 1 else "%d posti disponibili" % slots
-                    body = "%s — %s: %s" % (str(svc.get("name") or u["service"]).upper(), u["site_name"] or "", posti)
+                    scope = DAY_WINDOW_TEXT.get(window, DAY_WINDOW_TEXT[DEFAULT_DAY_WINDOW])
+                    posti = ("1 posto " if slots == 1 else "%d posti " % slots) + scope
+                    body = "%s — %s: %s" % (str(svc.get("name") or u["service"]).strip(), u["site_name"] or "", posti)
                     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})", first_book)
                     if m:
-                        body += ", primo slot %s/%s/%s %s:%s" % (m.group(3), m.group(2), m.group(1), m.group(4), m.group(5))
+                        body += ", primo %s/%s %s:%s" % (m.group(3), m.group(2), m.group(4), m.group(5))
                     res = await asyncio.to_thread(send_push, u["push_subscription"], {
                         "title": "CodaQ Monitor: posto disponibile!", "body": body + ". Tocca per aprire.",
                         "url": PAGES_URL, "tag": "codaq-disponibilita"})
