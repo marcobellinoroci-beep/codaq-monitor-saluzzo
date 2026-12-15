@@ -583,6 +583,65 @@ async def cq_services(client, site_id):
     return data["result"]
 
 
+CQ_BASE = CQ_API.rsplit("service/list", 1)[0] if CQ_API.endswith("service/list") else "https://service.codaq.it/api/webbook/"
+# Quanti mesi in avanti guardare nel calendario di book.codaq.it (mese corrente incluso).
+CQ_MONTHS_AHEAD = 3
+
+
+async def cq_put(client, path, data):
+    r = await client.request("PUT", CQ_BASE + path, data=data, timeout=20)
+    r.raise_for_status()
+    body = r.json()
+    if not isinstance(body, dict) or body.get("code") != "OK" or not isinstance(body.get("result"), list):
+        raise ValueError("risposta CodaQ non valida")
+    return body["result"]
+
+
+def _month_start(d, add):
+    m = d.month - 1 + add
+    return d.replace(year=d.year + m // 12, month=m % 12 + 1, day=1)
+
+
+async def cq_bookable(client, svc, now_rome):
+    """Posti davvero prenotabili online, letti dagli stessi dati usati da book.codaq.it.
+
+    service/list riporta in `slots` un conteggio che puo' comprendere slot non prenotabili
+    online (es. slot del giorno stesso riservati allo sportello/eliminacode) e in `firstBook`
+    un orario che puo' non comparire tra gli orari prenotabili. book.codaq.it invece mostra
+    i giorni con bookableday/list (service, date: giorni >= date nel mese di date) e gli
+    orari liberi di un giorno con slot/list (service, bookableday).
+    Restituisce (numero di orari futuri prenotabili, primo orario "YYYY-MM-DD HH:MM:SS").
+    """
+    service_id = svc.get("id")
+    if service_id is None:
+        raise ValueError("servizio senza id")
+    today = now_rome.date()
+    days = {}
+    for i in range(CQ_MONTHS_AHEAD + 1):
+        start = today if i == 0 else _month_start(today, i)
+        for d in await cq_put(client, "bookableday/list", {"service": str(service_id), "date": start.isoformat()}):
+            day = str(d.get("day") or "")
+            if day >= today.isoformat() and d.get("id") is not None:
+                days[day] = d["id"]
+    count = 0
+    first = ""
+    now_key = now_rome.strftime("%Y-%m-%d %H:%M:%S")
+    for day in sorted(days):
+        for sl in await cq_put(client, "slot/list", {"service": str(service_id), "bookableday": str(days[day])}):
+            t = str(sl.get("time") or "")
+            if not t:
+                continue
+            if len(t) == 5:
+                t += ":00"
+            key = day + " " + t
+            if key <= now_key:
+                continue  # orario gia' passato
+            count += 1
+            if not first or key < first:
+                first = key
+    return count, first
+
+
 def frequency_due(u, now_rome):
     last = u["last_checked_at"]
     freq = u["frequency"] or "1"
@@ -650,7 +709,19 @@ async def _run_check_locked():
                     slots = int(svc.get("slots") or 0)
                 except (TypeError, ValueError):
                     slots = 0
-                first_book = str(svc.get("firstBook") or "") if slots > 0 else ""
+                first_book = ""
+                if slots > 0:
+                    # `slots` di service/list non basta: conta solo gli orari che
+                    # book.codaq.it propone davvero per la prenotazione online.
+                    try:
+                        slots, first_book = await cq_bookable(client, svc, datetime.now(ROME))
+                    except Exception as err:
+                        summary["errors"] += 1
+                        log.warning("Orari prenotabili CodaQ non verificabili per il servizio %s (%s)",
+                                    svc.get("id"), type(err).__name__)
+                        with db() as conn:
+                            conn.execute("UPDATE codaq.users SET last_checked_at=now() WHERE id=%s", (u["id"],))
+                        continue
                 signature = ("%d|%s" % (slots, first_book)) if slots > 0 else ""
                 if slots <= 0 or signature == (u["last_signature"] or ""):
                     with db() as conn:

@@ -392,7 +392,7 @@
 
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=202612141220')
+        navigator.serviceWorker.register('./sw.js?v=202612150715')
           .then((reg) => { swRegistration = reg; })
           .catch((err) => { console.log('Service worker non registrato', err); });
       });
@@ -946,8 +946,9 @@
     }
 
     // ---- Controllo reale delle disponibilità su CodaQ ----
-    // service/list (site) restituisce per ogni servizio: slots (numero di posti liberi)
-    // e firstBook (primo slot disponibile). slots > 0 = c'è un posto prenotabile.
+    // service/list (site) restituisce per ogni servizio: slots e firstBook, ma questi valori
+    // possono includere slot non prenotabili online. La disponibilita' reale si verifica con
+    // bookableday/list + slot/list (vedi bookableOnline).
     const CHECK_STATE_KEY = 'codaqCheckState';
     let checkInProgress = false;
 
@@ -1010,6 +1011,59 @@
       return svc || null;
     }
 
+    // Posti davvero prenotabili online, letti dagli stessi dati usati da book.codaq.it.
+    // service/list riporta in `slots` un conteggio che puo' comprendere slot non prenotabili
+    // online (es. slot del giorno stesso riservati allo sportello/eliminacode) e in `firstBook`
+    // un orario che puo' non comparire tra gli orari prenotabili. book.codaq.it invece mostra
+    // i giorni con bookableday/list (service, date: giorni >= date nel mese di date) e gli
+    // orari liberi di un giorno con slot/list (service, bookableday).
+    const CQ_MONTHS_AHEAD = 3;
+
+    function romeNowParts() {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+      }).formatToParts(new Date());
+      const g = (t) => parts.find((x) => x.type === t).value;
+      return { day: g('year') + '-' + g('month') + '-' + g('day'), time: g('hour') + ':' + g('minute') + ':' + g('second') };
+    }
+
+    function monthStartKey(dayKey, add) {
+      const y = parseInt(dayKey.slice(0, 4), 10);
+      const m = parseInt(dayKey.slice(5, 7), 10) - 1 + add;
+      const yy = y + Math.floor(m / 12);
+      const mm = (m % 12) + 1;
+      return yy + '-' + String(mm).padStart(2, '0') + '-01';
+    }
+
+    async function bookableOnline(svc) {
+      const now = romeNowParts();
+      const days = new Map();
+      for (let i = 0; i <= CQ_MONTHS_AHEAD; i++) {
+        const start = i === 0 ? now.day : monthStartKey(now.day, i);
+        const list = await cqPut('bookableday/list', { service: svc.id, date: start });
+        for (const d of list || []) {
+          if (d && d.id != null && String(d.day) >= now.day) days.set(String(d.day), d.id);
+        }
+      }
+      const nowKey = now.day + ' ' + now.time;
+      let count = 0;
+      let first = '';
+      for (const day of Array.from(days.keys()).sort()) {
+        const slotsOfDay = await cqPut('slot/list', { service: svc.id, bookableday: days.get(day) });
+        for (const sl of slotsOfDay || []) {
+          let t = String((sl && sl.time) || '');
+          if (!t) continue;
+          if (t.length === 5) t += ':00';
+          const key = day + ' ' + t;
+          if (key <= nowKey) continue; // orario gia' passato
+          count++;
+          if (!first || key < first) first = key;
+        }
+      }
+      return { count, first };
+    }
+
     async function checkAvailability(manual) {
       if (checkInProgress || !monitoringIsActive()) return;
       if (!manual && !shouldRunScheduledCheck()) return;
@@ -1024,14 +1078,22 @@
           showCheckInfo('Ultimo controllo ' + timeLabel + ': servizio non trovato su CodaQ per la sede scelta.');
           return;
         }
-        const slots = Number(svc.slots || 0);
+        let slots = Number(svc.slots || 0);
+        let firstBook = '';
+        if (slots > 0) {
+          // `slots` di service/list non basta: conta solo gli orari che
+          // book.codaq.it propone davvero per la prenotazione online.
+          const real = await bookableOnline(svc);
+          slots = real.count;
+          firstBook = real.first;
+        }
         const available = slots > 0;
-        const signature = available ? slots + '|' + (svc.firstBook || '') : '';
+        const signature = available ? slots + '|' + firstBook : '';
         st.lastCheck = now.toISOString();
         if (!manual && (frequencySelect.value === 'day')) st.lastScheduledDay = localDateKey(now);
 
         if (available) {
-          const when = svc.firstBook ? ', primo slot ' + formatCodaqDate(svc.firstBook) : '';
+          const when = firstBook ? ', primo slot ' + formatCodaqDate(firstBook) : '';
           showCheckInfo('Ultimo controllo ' + timeLabel + ': ' + slots + ' post' + (slots === 1 ? 'o disponibile' : 'i disponibili') + when + '.');
           // Notifica solo quando compare disponibilità o cambiano posti/primo slot,
           // per non ripetere lo stesso avviso a ogni controllo.
@@ -1237,7 +1299,7 @@
 
     async function pushRegistration() {
       let reg = swRegistration || await navigator.serviceWorker.getRegistration();
-      if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612141220');
+      if (!reg) reg = await navigator.serviceWorker.register('./sw.js?v=202612150715');
       await Promise.race([navigator.serviceWorker.ready, new Promise((res) => setTimeout(res, 5000))]);
       return (await navigator.serviceWorker.getRegistration()) || reg;
     }
